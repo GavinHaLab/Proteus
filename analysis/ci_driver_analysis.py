@@ -8,7 +8,8 @@ patient data (CRPC-WCDT + BLCA-RA) and asks two questions:
    variance decomposition plus sample-, gene-, and gene×sample diagnostics.
 2. What makes a gene intrinsically hard? Answered by residualizing technical
    effects (a gene-level random effect) and relating that difficulty to
-   gene-level covariates.
+   gene-level covariates. Separate enrichment tests describe the biology
+   of frequent abstention and wide intervals, not residualized error.
 
 Design notes
 ------------
@@ -40,14 +41,22 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import zarr
+from scipy.stats import fisher_exact
 
-from analysis.analysis_utils import mdn_activity_odds_ratio_wide
+from analysis.analysis_utils import benjamini_hochberg, mdn_activity_odds_ratio_wide
+from analysis.cohorts import PATIENT_BENCHMARK_COHORTS
+from analysis.common import warn_missing_input
+from analysis.differential_expression import GSEA_HALLMARK_GMT
+from analysis.enrichment_utils import load_gmt
 from analysis.estimands import aor_bound
+from analysis.plot_utils import uncertainty_enrichment_bars
 from proteus.data.store import SCALAR_FEATURES, zarr_path_for_sample
 from proteus.paths import resolve_location
 
-__all__ = ["run_ci_driver_analysis"]
+__all__ = ["ENRICHMENT_LIBRARIES", "run_ci_driver_analysis"]
 
+ENRICHMENT_LIBRARIES = {"Hallmark": GSEA_HALLMARK_GMT, "Tabula_Sapiens": GSEA_HALLMARK_GMT.with_name("Tabula_Sapiens.gmt")}
+_ENRICHMENT_SIZE = 1000
 
 
 # On/off expression boundary in log2(CPM+1) (matches the analysis on/off
@@ -942,6 +951,62 @@ def _aggregate_gene_stats(long_df: pd.DataFrame) -> pd.DataFrame:
     return stats
 
 
+def _uncertainty_ranks(stats: pd.DataFrame, n_samples: int) -> pd.DataFrame:
+    """Use the same fully observed background for both gene lists."""
+    columns = ["fraction_abstained", "median_abs_aor", "median_ci_width"]
+    ranks = stats.loc[stats["n_obs"].eq(n_samples), columns].copy()
+    if len(ranks) <= _ENRICHMENT_SIZE or not np.isfinite(ranks.to_numpy()).all():
+        raise ValueError(f"Uncertainty enrichment needs more than {_ENRICHMENT_SIZE} fully observed genes with finite scores.")
+    for name, keys, ascending in (
+        ("abstention", ["fraction_abstained", "median_abs_aor", "gene"], [False, True, True]),
+        ("pi90_width", ["median_ci_width", "gene"], [False, True]),
+    ):
+        order = ranks.sort_values(keys, ascending=ascending).index
+        ranks[f"{name}_rank"] = pd.Series(np.arange(1, len(order) + 1), index=order)
+    return ranks
+
+
+def _overrepresentation(background: set[str], selected: set[str], terms: Dict[str, List[str]]) -> pd.DataFrame:
+    """One-sided Fisher tests; even terms with zero hits belong to the BH family."""
+    rows = []
+    for term, genes in terms.items():
+        members = background.intersection(genes)
+        hits = selected & members
+        a, b, c = len(hits), len(selected) - len(hits), len(members) - len(hits)
+        test = fisher_exact([[a, b], [c, len(background) - a - b - c]], alternative="greater")
+        rows.append({
+            "term": term, "background_size": len(background), "selected_size": len(selected),
+            "term_size": len(members), "overlap": a, "genes": ";".join(sorted(hits)),
+            "odds_ratio": test.statistic, "p_value": test.pvalue,
+        })
+    if not rows:
+        raise ValueError("No terms in uncertainty enrichment library.")
+    table = pd.DataFrame(rows)
+    table["p_adjusted_BH"] = benjamini_hochberg(table["p_value"])
+    return table.sort_values(["p_value", "term"])
+
+
+def _uncertainty_enrichment(stats: pd.DataFrame, n_samples: int, out_dir: Path) -> None:
+    ranks = _uncertainty_ranks(stats, n_samples)
+    ranks.to_csv(out_dir / "uncertainty_gene_ranks.tsv", sep="\t")
+    background = set(ranks.index)
+    for library, path in ENRICHMENT_LIBRARIES.items():
+        if not path.is_file():
+            warn_missing_input(f"CIDriverAnalysis {library} enrichment", path)
+            continue
+        terms = load_gmt(path, description=library)
+        label = library.replace("_", " ")
+        for name, description in (
+            ("abstention", f"most frequently withheld genes (|AOR| ≤ {aor_bound():g})"),
+            ("pi90_width", "genes with widest median 90% prediction intervals"),
+        ):
+            selected = set(ranks.index[ranks[f"{name}_rank"] <= _ENRICHMENT_SIZE])
+            table = _overrepresentation(background, selected, terms)
+            stem = out_dir / f"enrichment_{name}_{library}"
+            table.to_csv(stem.with_suffix(".tsv"), sep="\t", index=False)
+            uncertainty_enrichment_bars(table, str(stem), title=f"{label}: {_ENRICHMENT_SIZE:,} {description}")
+
+
 def _aggregate_gene_cohort_stats(
     long_df: pd.DataFrame, gene_cov: pd.DataFrame,
 ) -> pd.DataFrame:
@@ -1435,6 +1500,12 @@ def run_ci_driver_analysis(
     gene_cohort_stats = _aggregate_gene_cohort_stats(long_df, gene_cov)
     sample_stats.to_csv(os.path.join(out_dir, "sample_diagnostics.tsv"), sep="\t")
     gene_stats.to_csv(os.path.join(out_dir, "gene_diagnostics.tsv"), sep="\t")
+    if set(bundles) == set(PATIENT_BENCHMARK_COHORTS):
+        # A median can remain finite even if one patient's interval is missing.
+        incomplete = long_df.loc[~np.isfinite(long_df["ci_width"]), "gene"].unique()
+        _uncertainty_enrichment(gene_stats.drop(index=incomplete), len(sample_cov), Path(out_dir))
+    else:
+        print("  [skip] Uncertainty enrichment requires both CRPC-WCDT and BLCA-RA.")
     gene_cohort_stats.to_csv(
         os.path.join(out_dir, "gene_cohort_diagnostics.tsv"), sep="\t", index=False,
     )

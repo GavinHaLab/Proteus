@@ -55,6 +55,7 @@ __all__ = [
     'double_heatmap',
     'drug_target_boxes',
     'enrichment_dot_plot',
+    'uncertainty_enrichment_bars',
     'forest_plot',
     'panel_size_curves',
     'value_heatmaps',
@@ -2208,8 +2209,29 @@ def volcano_plot(
 
 
 # ---------------------------------------------------------------------------
-# Enrichment dot plot (GSEA results)
+# Over-representation bars and GSEA dot plots
 # ---------------------------------------------------------------------------
+
+def uncertainty_enrichment_bars(table: pd.DataFrame, name: str, *, title: str) -> None:
+    """Enrichr-style top ten; length and shading encode nominal P, not adjusted P."""
+    top = table.head(10)
+    scores = -np.log10(top["p_value"].to_numpy().clip(min=np.finfo(float).tiny))
+    palette = mpl.colors.LinearSegmentedColormap.from_list("enrichment", ["#DCDAD6", "#994443", "#ED6060"])
+    fig, ax = plt.subplots(figsize=(7.0, 3.8))
+    ax.barh(np.arange(len(top)), scores, color=palette(scores / max(scores.max(), np.finfo(float).eps)))
+    ax.invert_yaxis()
+    for y, term in enumerate(top["term"]):
+        if term.startswith("HALLMARK_"):
+            term = " ".join(
+                word if len(word) <= 4 or any(c.isdigit() for c in word) else word.capitalize()
+                for word in term.removeprefix("HALLMARK_").split("_")
+            )
+        ax.text(0.01, y, term, transform=ax.get_yaxis_transform(), va="center", fontsize=9, fontweight="bold")
+    ax.set_title(title, loc="left", fontsize=10, fontweight="bold")
+    ax.set_axis_off()
+    fig.savefig(f"{name}.pdf", bbox_inches="tight")
+    plt.close(fig)
+
 
 def enrichment_dot_plot(
     gsea_df: pd.DataFrame,

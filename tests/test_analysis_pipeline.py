@@ -636,6 +636,30 @@ def _score_fixture():
     return expression, gene_sets, genes
 
 
+def test_uncertainty_lists_share_complete_genes_and_break_ties_deterministically():
+    from analysis.ci_driver_analysis import _uncertainty_ranks
+
+    genes = pd.Index([f"G{i:04d}" for i in range(1003)], name="gene")
+    stats = pd.DataFrame({"n_obs": 21, "fraction_abstained": 0.5, "median_abs_aor": 2., "median_ci_width": 3.}, index=genes)
+    stats.loc["G0000", "n_obs"] = 20
+    stats.loc["G1002", "median_abs_aor"] = 1.
+    stats.loc["G1001", "median_ci_width"] = 4.
+    ranks = _uncertainty_ranks(stats.iloc[::-1], 21)
+    assert "G0000" not in ranks.index
+    assert set(ranks.index[ranks.abstention_rank > 1000]) == {"G1000", "G1001"}
+    assert set(ranks.index[ranks.pi90_width_rank > 1000]) == {"G1000", "G1002"}
+
+
+def test_uncertainty_fisher_uses_measurable_symbols_and_full_bh_family():
+    from analysis.ci_driver_analysis import _overrepresentation
+
+    table = _overrepresentation(set("ABCDE"), set("AB"), {"hit": ["A", "A", "B", "X"], "miss": ["C", "D"]})
+    assert table["term"].tolist() == ["hit", "miss"]
+    assert table.iloc[0]["genes"] == "A;B"
+    np.testing.assert_allclose(table["p_value"], [0.1, 1.0])
+    np.testing.assert_allclose(table["p_adjusted_BH"], [0.2, 1.0])
+
+
 def test_enrichment_score_equals_gseapy_and_is_a_property_of_one_sample():
     gseapy = pytest.importorskip("gseapy")
     from analysis import program_scores as ps

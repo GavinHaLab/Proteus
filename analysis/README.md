@@ -282,6 +282,30 @@ pairs actually used; missing observations are never counted as abstentions.
     measured and predicted scores are standardised separately across the
     displayed samples. Where groups or visits are compared, they share one
     reference population (all values in the panel).
+- **Uncertainty enrichment** (`Benchmarking_Patient/CIDriverAnalysis/`).
+  Pool the matched CRPC-WCDT and BLCA-RA patients, weighting each patient
+  equally. `uncertainty_gene_ranks.tsv` gives the common background: genes
+  with finite RNA, predictive mean, AOR and PI90 width in every patient.
+  Take the top 1,000 genes separately by fraction withheld (|AOR| ≤ the
+  run bound, default 2; ties by lower median |AOR|, then gene symbol) and
+  median PI90 width (q95 − q05; ties by gene symbol). These capture
+  uncertainty about activity and expression magnitude respectively, not
+  observed prediction error or inferred cell abundance. These rankings and
+  Fisher tests are not adjusted for TFx or depth. The separate variance
+  decomposition includes TFx and local TSS depth, not whole-library depth.
+
+  Test each list offline against the same MSigDB Hallmark 2026.1 human GMT
+  used for GSEA and the [Enrichr Tabula Sapiens snapshot](https://maayanlab.cloud/Enrichr/geneSetLibrary?mode=text&libraryName=Tabula_Sapiens)
+  (`reference/Tabula_Sapiens.gmt`, 469 terms, retrieved 2026-12-21;
+  Enrichr does not specify an atlas release). Intersect unique term symbols
+  with the background. Use one-sided Fisher exact tests for overrepresentation
+  and BH across all terms including zero hits, separately for each of the
+  four list/library pairs (adjusted P < 0.05). `enrichment_{abstention,pi90_width}_{Hallmark,Tabula_Sapiens}.tsv`
+  reports every term, overlap genes, counts, odds ratio and both P values.
+  Matching PDFs show the ten smallest nominal P values, ties by term name.
+  Bar length is −log10(P); shading runs from grey to red relative to the
+  panel maximum. Red does not imply BH significance. No patient data or
+  gene lists are submitted to Enrichr.
 - **Panel size** (`panel_size.py`): the mean reference-standardised
   expression of a panel of a Hallmark program's genes (each gene's mean and
   s.d. in the tumor RNA of the 50 TDS patients, s.d. floored at 0.5), for

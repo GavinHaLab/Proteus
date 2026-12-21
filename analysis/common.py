@@ -362,8 +362,14 @@ def _primary_analysis_fingerprint(section: str, args: argparse.Namespace) -> str
     """Keep each primary fit and its enrichment together on resume."""
     if section == "Benchmarking_Patient":
         from analysis.benchmark_estimates import benchmark_inputs
+        from analysis.ci_driver_analysis import ENRICHMENT_LIBRARIES
 
         paths = benchmark_inputs("Patient_Estimates")
+        paths.extend(ENRICHMENT_LIBRARIES.values())
+        paths.extend(PROJECT_ROOT / "analysis" / name for name in ("ci_driver_analysis.py", "plot_utils.py"))
+        root = _section_output_path(section) / "CIDriverAnalysis"
+        paths.extend(root.glob("enrichment_*"))
+        paths.append(root / "uncertainty_gene_ranks.tsv")
     else:
         discovery = section == "Discovery_Patient"
         cohorts = ["CRPC-Pluvicto", "CRPC-UW" if discovery else "CRPC-RA"]
