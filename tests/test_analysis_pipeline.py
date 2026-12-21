@@ -119,6 +119,37 @@ def test_score_cell_pairs_methods_on_shared_observations(tmp_path):
     assert value("mae", "Proteus", "XGBoost")["ci_high"] < 0
 
 
+def test_with_cup_confusion_pools_calls_after_calibration():
+    from analysis.benchmarking import _pooled_confusion
+
+    rows = []
+    for cohort, size, cut in zip(cohorts.HELD_OUT_PATIENT_COHORTS, (2, 3, 5), (1, 4, 7)):
+        truth = np.array([3., 0.] + [0.] * (size - 2))
+        scores = np.full(size, cut)
+        odds = np.array([3., 2.] + [-3.] * (size - 2))
+        counts = analysis_utils.compute_onoff_confusion(truth, scores, odds, 2., prediction_threshold=cut)
+        rows.append(dict(counts, cohort=cohort, model="example", threshold=cut, specificity=1 - counts["fpr"]))
+    pooled = _pooled_confusion(pd.DataFrame(rows))
+    assert len(pooled) == 1
+    row = pooled.iloc[0]
+    assert row["ppv"] == pytest.approx(3 / 7)
+    assert row["coverage"] == pytest.approx(7 / 10)
+    assert row["n_indet"] == 3 and row["specificity"] == 0
+    assert pd.isna(row["threshold"])
+    with pytest.raises(ValueError, match="one confusion row"):
+        _pooled_confusion(pd.DataFrame(rows[:-1]))
+
+
+def test_with_cup_preserves_cohort_specific_tfx_eligibility(tmp_path, monkeypatch):
+    cell = _synthetic_cell(donors=("KP1",))
+    cell.samples.iloc[0, cell.samples.columns.get_loc("parental_tfx")] = np.nan
+    monkeypatch.setattr(bench, "load_benchmark", lambda *args, **kwargs: cell)
+    loaded, _ = bench._original_depth_cohorts(
+        cohorts.HELD_OUT_PATIENT_COHORTS, ["Proteus"], _settings(tmp_path), minimum_tfx=0.05,
+    )
+    assert {key: len(value.samples) for key, value in loaded.items()} == {"CRPC-WCDT": 8, "BLCA-RA": 8, "CUP": 9}
+
+
 def test_activity_views_share_calibration_pairs_before_abstention(tmp_path):
     from analysis.benchmarking import _confusion_rows
     from analysis.pipeline_config import benchmark_model_views

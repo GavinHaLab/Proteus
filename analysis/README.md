@@ -183,6 +183,21 @@ entry and its name in those views.
 
 Every score is oriented so that higher means more expressed.
 
+The parallel `COMPLETE_withCUP/` and `SUBSET_withCUP/` views add the eight
+RNA-matched CUP patients (squares, no TFx filter) to CRPC-WCDT (circles)
+and BLCA-RA (diamonds). Both views wait for the full comparator inputs.
+Under `results_holdout/`, use `CUP/predictions_tumor.tsv` in each of
+`XGBoost_full/`, `XGBoost_scalars/` and `kNN_cfDNA/`,
+`EPIC-Seq/CUP/EPICSeqInferredExpressionValues.txt` and
+`APEX/grouped/CUP/apex_k4k36_expression_matrix.tsv`. Use the CUP cfDNA
+sample IDs. No CUP substitution is made. PanelSize and DepthTFx are unchanged.
+
+Only the new `OnOffConfusion_*` panels replace cohort bars with one solid
+bar per model. Their TSVs sum TP, FP, TN, FN and withheld counts after
+cohort-specific classification and recompute rates from those counts.
+Different thresholds leave the pooled threshold blank; the individual cuts
+are in `COMPLETE_withCUP/activity_cuts.tsv`.
+
 - **XGBoost** is retrained on the TDS split with Proteus's row emphasis and
   tuned on Proteus's objective; see [XGBoost/README.md](XGBoost/README.md). Its
   held-out-fold predictions are read from
@@ -231,7 +246,7 @@ pairs actually used; missing observations are never counted as abstentions.
     pooled held-out-fold predictions of the 50 CRPC-RA and SCLC development
     patients of the TDS split, on the gene–patient pairs finite for all of
     them. The reserved CRPC-RA patients are outside the split. The threshold
-    is applied unchanged to CRPC-WCDT and BLCA-RA and to every gene set.
+    is applied unchanged to CRPC-WCDT, BLCA-RA and CUP and to every gene set.
   - *Evaluation-derived, optimistic*: APEX, the EPIC-Seq scores, `kNN_cfDNA`
     and `TrainingMean` have no development-cohort predictions. Each takes
     the threshold that maximises J within the evaluation cohort, gene set
@@ -419,7 +434,7 @@ directories named for what they show:
 Audit/                      routing, independence checks, condition grid, input schema, method registry
 Examples/
 Benchmarking_Synthetic/     COMPLETE/ SUBSET/
-Benchmarking_Patient/       COMPLETE/ SUBSET/ CIDriverAnalysis/ Ablations/ DepthTFx/ PanelSize/
+Benchmarking_Patient/       COMPLETE/ SUBSET/ COMPLETE_withCUP/ SUBSET_withCUP/ CIDriverAnalysis/ Ablations/ DepthTFx/ PanelSize/
 Uncertainty/                OOF_Patient/ OOF_CRPC-RA/ OOF_SCLC/ PI90Coverage/
 Validation_PDX/             PC-PDX/ SCLC-PDX/ CrossCohort/
 Validation_Patient/         CRPC-RA/ SCLC/ CRPC-WCDT/ BLCA-RA/ CrossCohort/ CUP/ GeneArchitecture/ SpecimenEffects/ LeaveCohortOut/

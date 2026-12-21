@@ -17,7 +17,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from analysis.analysis_utils import load_holdout_predictions_epicseq, load_truth, read_long_matrices
+from analysis.analysis_utils import clean_epicseq_sample_names, load_holdout_predictions_epicseq, load_truth, read_long_matrices
 from analysis.cohorts import (
     HELD_OUT_PATIENT_COHORTS, PATIENT_TRAINING_COHORTS, PDX_TRAINING_COHORTS, PROJECT_ROOT, TDS_CV_DIR, TDS_FOLDS, XGBOOST_TRAINING_ROOT,
     canonical_sample_id, condition_table, load_tds_split, reserved_crpc_ra_patients, training_units,
@@ -39,7 +39,7 @@ HOLDOUT_ROOT = PROJECT_ROOT / "results_holdout"
 DATASETS = ("CRPC-WCDT", "BLCA-RA", "CUP", "PHS", "PHA")
 # APEX writes one matrix per run: its PHA samples are split over two runs, and the original-depth
 # libraries of both patient cohorts share one.
-_APEX_DIRECTORIES = {"PHA": ("admixtures", "natives"), "PHS": ("s3",), "CRPC-WCDT": ("raw",), "BLCA-RA": ("raw",)}
+_APEX_DIRECTORIES = {"PHA": ("admixtures", "natives"), "PHS": ("s3",), "CRPC-WCDT": ("raw",), "BLCA-RA": ("raw",), "CUP": ("CUP",)}
 _APEX_MATRIX = "apex_k4k36_expression_matrix.tsv"
 # Stand-in while the original-depth APEX run is pending: the same libraries downsampled to 30x at
 # their native tumor fraction, read from the ``natives`` run under their parents' names.
@@ -214,6 +214,8 @@ def load_method_matrix(method: str, dataset: str, cache_dir: Optional[Path] = No
                 raise ValueError(f"{paths[0]}: no {prefix}*{suffix} library to stand in for {dataset}.")
     elif spec.reader == "epic":
         matrix = load_holdout_predictions_epicseq(str(paths[0]), EPIC_SCORE_COLUMNS, cache_dir)[str(spec.column)]
+        if dataset == "CUP":
+            matrix.columns = clean_epicseq_sample_names(matrix.columns)
     else:
         matrix = read_long_matrices(paths[0], [str(spec.column)], "long", cache_dir)[str(spec.column)]
     matrix.columns = pd.Index([canonical_sample_id(str(sample)) for sample in matrix.columns], name="sample")

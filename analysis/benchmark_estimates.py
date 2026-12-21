@@ -22,8 +22,8 @@ import pandas as pd
 
 from analysis import estimands as est
 from analysis import plot_utils as plots
-from analysis.analysis_utils import _mdn_activity_odds_ratio
-from analysis.cohorts import ELIGIBILITY, PATIENT_BENCHMARK_COHORTS, PHA_METRICS_PATH, TDS_FOLDS, TDS_SPLIT_PATH, eligible_by_tfx
+from analysis.analysis_utils import PROJECT_ROOT, _mdn_activity_odds_ratio
+from analysis.cohorts import ELIGIBILITY, HELD_OUT_PATIENT_COHORTS, PATIENT_BENCHMARK_COHORTS, PHA_METRICS_PATH, TDS_FOLDS, TDS_SPLIT_PATH, eligible_by_tfx
 from analysis.common import RunSettings, call_gene_sets, split_statistic, warn_missing_input, write_table
 from analysis.differential_expression import GSEA_HALLMARK_GMT
 from analysis.comparators import (
@@ -45,7 +45,7 @@ ABLATION_METHODS = tuple(model for model in BENCHMARK_COMPLETE_MODELS if model =
 COMPARED_METHODS = tuple(model for model in BENCHMARK_COMPLETE_MODELS if model not in BASELINES and model not in _PROTEUS_ABLATIONS)
 # Every registered method, scored per cohort and on the pooled patients of each admixture condition.
 ALL_METHODS = tuple(model for model in BENCHMARK_COMPLETE_MODELS if model not in BASELINES)
-# CRPC-WCDT and BLCA-RA patients scored as one cohort; the comparators have no CUP predictions.
+# Only CRPC-WCDT and BLCA-RA contribute admixtures.
 POOLED_PATIENTS = " + ".join(PATIENT_BENCHMARK_COHORTS)
 # Therapeutic targets fixed before the depth and dilution analysis was run.
 TARGET_GENES = ("STEAP1", "DLL3", "NECTIN4", "SEZ6")
@@ -342,6 +342,12 @@ def _method_paths(methods: Iterable[str], datasets: Iterable[str]) -> List[Path]
 
 def benchmark_inputs(group: str) -> List[Path]:
     """Prediction files a benchmark group reads, present or pending."""
+    if group == "Patient_Estimates_withCUP":
+        return list(dict.fromkeys([
+            *benchmark_inputs("Patient_Estimates"), *_method_paths(ALL_METHODS, ["CUP"]),
+            *(PROJECT_ROOT / "labels" / f"{cohort}_{label}.tsv"
+              for cohort in HELD_OUT_PATIENT_COHORTS for label in ("Log2CPMplus1", "TFX_Subtype")),
+        ]))
     return {
         "Patient_Estimates": [
             *_method_paths(ALL_METHODS, PATIENT_BENCHMARK_COHORTS),
@@ -420,7 +426,7 @@ def _original_depth_cohorts(
         except FileNotFoundError as error:
             notes.append(f"{cohort}: pending ({error})")
             continue
-        if minimum_tfx is not None:
+        if minimum_tfx is not None and cohort != "CUP":
             keep = benchmark.samples["parental_tfx"].ge(minimum_tfx) | (minimum_tfx == 0)
             loaded[cohort] = benchmark.subset(keep.to_numpy())
         else:
@@ -429,19 +435,20 @@ def _original_depth_cohorts(
     return loaded, notes
 
 
-def run_patient_estimates(settings: RunSettings) -> List[str]:
-    """Original-depth CRPC-WCDT and BLCA-RA: Proteus against every comparator with paired intervals.
+def run_patient_estimates(settings: RunSettings, *, with_cup: bool = False) -> List[str]:
+    """Original-depth patient cohorts: Proteus against every comparator with paired intervals.
 
     What the COMPLETE panels do not hold: the paired difference of Proteus
     to each comparator (every method rescored on the same draw of patients),
     AUROC of activity calls with intervals and class counts, and the cut at
     which each method is called.
     """
-    out_dir = settings.section_dir("Benchmarking_Patient/COMPLETE")
+    shown = HELD_OUT_PATIENT_COHORTS if with_cup else PATIENT_BENCHMARK_COHORTS
+    out_dir = settings.section_dir("Benchmarking_Patient/COMPLETE_withCUP" if with_cup else "Benchmarking_Patient/COMPLETE")
     gene_sets = call_gene_sets()
     methods = [*COMPARED_METHODS, *BASELINES]
     cohorts, notes = _original_depth_cohorts(
-        PATIENT_BENCHMARK_COHORTS, ALL_METHODS, settings, with_proteus_fields=True, minimum_tfx=settings.minimum_tfx,
+        shown, ALL_METHODS, settings, with_proteus_fields=True, minimum_tfx=settings.minimum_tfx,
     )
     estimates, calls = [], []
     for cohort, cell in cohorts.items():
@@ -460,7 +467,6 @@ def run_patient_estimates(settings: RunSettings) -> List[str]:
     write_table(used[["view", *CUT_COLUMNS]].drop_duplicates().sort_values(["evaluation_labels_used", "method", "cohort", "gene_set", "view"]), out_dir / "activity_cuts.tsv")
     table = pd.concat(estimates, ignore_index=True)
     write_table(table, out_dir / "estimates.tsv")
-    shown = list(PATIENT_BENCHMARK_COHORTS)
     _plot_paired_differences(table, "gvw_rho", out_dir / "gvw_rho_paired_difference", "ΔρGVW, Proteus − comparator", methods, shown)
     _plot_paired_differences(table, "mae", out_dir / "MAE_paired_difference", "ΔMAE, Proteus − comparator", methods, shown)
     return notes

@@ -29,6 +29,7 @@ __all__ = [
     'compute_gene_variance',
     'compute_logrank_p',
     'compute_onoff_confusion',
+    'onoff_rates',
     'compute_subset_metrics',
     'CRPC_WCDT_COMPLETE_SAMPLES',
     'ensure_dir',
@@ -1828,6 +1829,16 @@ def _rate(numerator: int, denominator: int) -> float:
     return numerator / denominator if denominator > 0 else float("nan")
 
 
+def onoff_rates(tp: int, fp: int, tn: int, fn: int, n_total: int) -> Dict[str, float]:
+    """Only coverage includes withheld pairs in its denominator."""
+    n_called = tp + fp + tn + fn
+    return {
+        "accuracy": _rate(tp + tn, n_called), "ppv": _rate(tp, tp + fp), "npv": _rate(tn, tn + fn),
+        "fpr": _rate(fp, fp + tn), "fnr": _rate(fn, fn + tp), "sensitivity": _rate(tp, tp + fn),
+        "coverage": _rate(n_called, n_total),
+    }
+
+
 def compute_onoff_confusion(
     truth_flat: np.ndarray,
     pred_flat: np.ndarray,
@@ -1872,9 +1883,7 @@ def compute_onoff_confusion(
         "n_total": n_total, "n_truth_on": int(truth_on.sum()), "n_truth_off": int((~truth_on).sum()),
         "n_on": int(call_on.sum()), "n_off": int(call_off.sum()), "n_indet": n_total - n_called,
         "tp": tp, "fp": fp, "tn": tn, "fn": fn,
-        "accuracy": _rate(tp + tn, n_called), "ppv": _rate(tp, tp + fp), "npv": _rate(tn, tn + fn),
-        "fpr": _rate(fp, fp + tn), "fnr": _rate(fn, fn + tp), "sensitivity": _rate(tp, tp + fn),
-        "coverage": _rate(n_called, n_total),
+        **onoff_rates(tp, fp, tn, fn, n_total),
     }
 
 

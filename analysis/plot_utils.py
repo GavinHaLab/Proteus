@@ -2050,6 +2050,10 @@ def benchmark_cohort_retention_curve(
         "BLCA-RA": {"marker": "o", "linestyle": "-"},
         "CRPC-WCDT": {"marker": "s", "linestyle": ":"},
     }
+    if "CUP" in cohort_order:
+        cohort_style_map["CUP"] = {"marker": "s", "linestyle": "--"}
+        for cohort in cohort_style_map:
+            cohort_style_map[cohort]["marker"] = COHORT_MARKERS[cohort]
 
     fig, ax = plt.subplots(figsize=(8.5, 5.5))
     plotted_any = False
@@ -3331,8 +3335,7 @@ def benchmark_patient_onoff_confusion_plot(
     Layout:
       - Left: one Truth row + model rows, each with a bar per cohort (the
         first solid, the second hatched); a single cohort gives one plain bar.
-      - Right: per model/cohort thin horizontal metric bars for
-        PPV/NPV/Sensitivity/Specificity/Coverage.
+      - Right: grouped bars for PPV, NPV, specificity and sensitivity.
 
     The input table must contain columns:
       model, cohort, n_total, n_on, n_off, n_indet,
@@ -3557,7 +3560,7 @@ def benchmark_patient_onoff_confusion_plot(
     _set_explicit_ticks(ax_right, y_ticks=np.linspace(0.0, 1.0, 5))
     ax_right.set_xlabel("Metric", fontsize=10)
     ax_right.set_ylabel("Metric value", fontsize=10)
-    ax_right.set_title("Per-metric model/cohort bars", fontsize=11, fontweight="bold")
+    ax_right.set_title("Per-metric model/cohort bars" if paired_cohorts else "Per-metric model bars", fontsize=11, fontweight="bold")
     ax_right.grid(True, axis="y", alpha=0.18)
     ax_right.set_box_aspect(0.5)
 
@@ -3747,7 +3750,7 @@ def ci_width_vs_absolute_residual_scatter(
 # circles for CRPC-WCDT, diamonds for BLCA-RA.
 # ---------------------------------------------------------------------------
 
-COHORT_MARKERS: Dict[str, str] = {"CRPC-WCDT": "o", "BLCA-RA": "D", "PHS": "s", "CUP": "^"}
+COHORT_MARKERS: Dict[str, str] = {"CRPC-WCDT": "o", "BLCA-RA": "D", "PHS": "s", "CUP": "s"}
 _FALLBACK_MARKERS = ("o", "D", "s", "^", "v", "P", "X", "<", ">", "h")
 
 

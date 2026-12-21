@@ -1,4 +1,4 @@
-"""Benchmarking_Synthetic (PHS) and Benchmarking_Patient (CRPC-WCDT, BLCA-RA) groups."""
+"""Benchmarking_Synthetic (PHS) and Benchmarking_Patient (CRPC-WCDT, BLCA-RA, with and without CUP)."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from analysis.analysis_utils import (
     load_pdx_truth_for_phs,
     load_truth,
     mdn_activity_odds_ratio_wide,
+    onoff_rates,
     parse_phs_sample,
     PROJECT_ROOT,
     read_long_matrices,
@@ -53,7 +54,7 @@ from analysis.benchmark_estimates import (
 )
 from analysis.ci_driver_analysis import run_ci_driver_analysis
 from analysis import estimands as est
-from analysis.cohorts import canonical_sample_id, condition_table
+from analysis.cohorts import HELD_OUT_PATIENT_COHORTS, canonical_sample_id, condition_table
 from analysis.estimands import aor_bound
 from analysis.comparators import (
     BASELINES,
@@ -583,6 +584,7 @@ def _confusion_rows(
             **{name: float(confusion.get(name, float("nan"))) for name in ("accuracy", "ppv", "npv", "sensitivity")},
             "fpr": fpr, "specificity": 1.0 - fpr if np.isfinite(fpr) else float("nan"),
             "coverage": float(confusion.get("coverage", float("nan"))),
+            **{name: int(confusion[name]) for name in ("tp", "fp", "tn", "fn")},
         })
 
     samples = truth_wide.columns
@@ -609,6 +611,24 @@ def _confusion_rows(
                 threshold=ONOFF_THRESHOLD, prediction_threshold=float(cut["threshold"]),
             ), cut)
     return rows
+
+
+def _pooled_confusion(table: pd.DataFrame) -> pd.DataFrame:
+    """Combine calls, not scores: evaluation-derived cuts are specific to each cohort."""
+    counts = ["n_total", "n_truth_on", "n_truth_off", "n_on", "n_off", "n_indet", "tp", "fp", "tn", "fn"]
+    pooled = []
+    for model, rows in table.groupby("model", sort=False):
+        if sorted(rows["cohort"]) != sorted(HELD_OUT_PATIENT_COHORTS):
+            raise ValueError(f"{model}: expected one confusion row per held-out cohort, got {rows['cohort'].tolist()}")
+        row = rows.iloc[0].to_dict()
+        row["cohort"] = " + ".join(HELD_OUT_PATIENT_COHORTS)
+        if rows["threshold"].nunique() != 1:
+            row["threshold"] = np.nan
+        row.update(rows[counts].sum().to_dict())
+        rates = onoff_rates(row["tp"], row["fp"], row["tn"], row["fn"], row["n_total"])
+        row.update(rates, specificity=1.0 - rates["fpr"])
+        pooled.append(row)
+    return pd.DataFrame(pooled, columns=table.columns)
 
 
 def _view_confusion_rows(
@@ -689,15 +709,28 @@ def run_benchmarking_panft(args: argparse.Namespace) -> None:
     ):
         run_section(f"Benchmarking_Patient/{directory}", runner, lambda name=name: benchmark_inputs(f"Patient_{name}"), settings)
 
+    def run_with_cup(settings: RunSettings) -> List[str]:
+        _run_patient_benchmark(args, with_cup=True)
+        return run_patient_estimates(settings, with_cup=True)
 
-def _run_patient_benchmark(args: argparse.Namespace) -> None:
+    inputs = benchmark_inputs("Patient_Estimates_withCUP")
+    missing = [path for path in inputs if not path.exists()]
+    for path in missing:
+        warn_missing_input("Benchmarking_Patient COMPLETE_withCUP and SUBSET_withCUP", path)
+    if not missing:
+        run_section("Benchmarking_Patient/COMPLETE_withCUP", run_with_cup, lambda: inputs, settings)
+
+
+def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) -> None:
     """Panels and tables of the original-depth patient benchmark (COMPLETE and SUBSET views)."""
     out_dir = section_results_dir("Benchmarking_Patient")
+    cohorts = HELD_OUT_PATIENT_COHORTS if with_cup else PATIENT_BENCHMARK_COHORTS
+    suffix = "_withCUP" if with_cup else ""
+    overwrite = with_cup or args.overwrite
 
     subset_view_models = tuple(benchmark_model_views().get("SUBSET", ()))
     pooled_threshold_pairs: Dict[str, Dict[str, List[np.ndarray]]] = {}
     confusion_rows: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-    cohort_inputs: Dict[str, Tuple[pd.DataFrame, Dict[str, pd.DataFrame], Dict[str, Dict[str, Optional[pd.DataFrame]]]]] = {}
 
     # Pooled uncertainty-vs-residual arrays across both patient cohorts.
     pooled_ci_width: List[np.ndarray] = []
@@ -721,14 +754,14 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
     # (matched, restricted patient sets pooled across cohorts after the loop).
     ci_driver_bundles: Dict[str, Dict[str, Any]] = {}
 
-    for cohort in PATIENT_BENCHMARK_COHORTS:
+    for cohort in cohorts:
         print(f"\n  ── Cohort: {cohort} ──")
 
         # Load truth
         truth_path = PROJECT_ROOT / "labels" / f"{cohort}_Log2CPMplus1.tsv"
         require_existing_path(truth_path, description=f"Benchmarking_Patient truth for {cohort}")
         truth_wide = load_truth(cohort)
-        subtypes_df = load_filtered_subtypes_for_reference(
+        subtypes_df = None if cohort == "CUP" else load_filtered_subtypes_for_reference(
             cohort,
             truth_wide.columns,
             minimum_tfx=args.minimum_tfx,
@@ -760,8 +793,8 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
                 continue
             if METHODS[model_name].reader != "proteus":
                 pred = load_method_matrix(model_name, cohort)
-                if METHODS[model_name].reader == "epic":
-                    pred.columns = _PANFT_EPIC_CLEANERS.get(cohort, clean_epicseq_sample_names)(pred.columns)
+                if METHODS[model_name].reader == "epic" and cohort in _PANFT_EPIC_CLEANERS:
+                    pred.columns = _PANFT_EPIC_CLEANERS[cohort](pred.columns)
                 apply_prefix_map(pred, pmap)
                 model_preds[model_name] = filter_wide_to_samples(pred, keep_samples)
                 print(f"    Loaded {model_name}: {model_preds[model_name].shape[1]} samples")
@@ -816,6 +849,8 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
             if all(sample in pw.columns for pw in model_preds.values())
         ]
         if not common_samples:
+            if with_cup:
+                raise ValueError(f"{cohort}: no RNA-matched samples common to all methods for the three-cohort benchmark")
             print(f"  [skip] No samples common to all models for {cohort}")
             continue
         dropped_samples = [s for s in truth_wide.columns if s not in set(common_samples)]
@@ -841,7 +876,7 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
         _ci_mdn = proteus_mdn.get("Proteus", {})
         _ci_pred = model_preds.get("Proteus")
         if (
-            _ci_pred is not None
+            not with_cup and _ci_pred is not None
             and subtypes_df is not None
             and all(
                 _ci_mdn.get(_k) is not None
@@ -874,7 +909,6 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
         all_sample_rho_rows += sample_rho_rows
         if intervals is not None:
             interval_tables.append(intervals)
-        cohort_inputs[cohort] = (truth_wide, model_preds, proteus_mdn)
 
         # ROC on/off gene calling (per cohort)
         for view_name, view_models in benchmark_model_views().items():
@@ -884,8 +918,8 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
                 truth_wide,
                 view_preds,
                 {m: proteus_mdn[m] for m in view_order if m in proteus_mdn},
-                ensure_dir(os.path.join(out_dir, view_name)),
-                args.overwrite,
+                ensure_dir(os.path.join(out_dir, view_name + suffix)),
+                overwrite,
                 view_order,
                 cohort,
             )
@@ -893,7 +927,7 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
         # Accumulate CI-width / |residual| pairs from Proteus for this cohort.
         # Uses the canonical "Proteus" model (full CI tables required).
         _proteus_mdn_tables = proteus_mdn.get("Proteus", {})
-        _proteus_pred = proteus_pred_wide
+        _proteus_pred = None if with_cup else proteus_pred_wide
         if (
             _proteus_pred is not None
             and _proteus_mdn_tables.get("ci_lo_wide") is not None
@@ -1126,16 +1160,21 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
     if subset_model_order:
         write_pooled_benchmark_threshold_artifacts(
             pooled_threshold_pairs,
-            ensure_dir(os.path.join(out_dir, "SUBSET")),
-            args.overwrite,
+            ensure_dir(os.path.join(out_dir, "SUBSET" + suffix)),
+            overwrite,
             subset_model_order,
         )
 
     for (view_name, gs_display), rows in confusion_rows.items():
-        view_out = ensure_dir(os.path.join(out_dir, view_name))
+        view_out = ensure_dir(os.path.join(out_dir, view_name + suffix))
         conf_df = pd.DataFrame(rows)
         if conf_df.empty:
             continue
+        if with_cup:
+            conf_df = _pooled_confusion(conf_df)
+        else:
+            conf_df = conf_df.drop(columns=["tp", "fp", "tn", "fn"])
+        comparison = " + ".join(cohorts) if with_cup else "by cohort"
         stem = f"OnOffConfusion_AORAbs{aor_bound():g}_{gs_display}_by_cohort"
         conf_df.to_csv(os.path.join(view_out, f"{stem}.tsv"), sep="\t", index=False)
         present_models = set(conf_df["model"].astype(str))
@@ -1144,15 +1183,15 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
             True,
             conf_df,
             os.path.join(view_out, stem),
-            title=f"On/Off Confusion - {gs_display} (withheld where |AOR| \u2264 {aor_bound():g}), by cohort",
+            title=f"On/Off Confusion - {gs_display} (withheld where |AOR| \u2264 {aor_bound():g}), {comparison}",
             model_order=[model for model in ("Proteus (uncertainty-informed)", *benchmark_model_views()[view_name]) if model in present_models],
-            cohort_order=list(PATIENT_BENCHMARK_COHORTS),
+            cohort_order=[comparison] if with_cup else list(cohorts),
         )
 
-    # Save summary TSV
-    metrics_table.to_csv(
-        os.path.join(out_dir, "summary_benchmarking_all.tsv"), sep="\t", index=False,
-    )
+    if not with_cup:
+        metrics_table.to_csv(
+            os.path.join(out_dir, "summary_benchmarking_all.tsv"), sep="\t", index=False,
+        )
     print(f"\n  Summary: {len(metrics_table)} rows")
     print(metrics_table.to_string(index=False))
 
@@ -1162,11 +1201,14 @@ def _run_patient_benchmark(args: argparse.Namespace) -> None:
             gene_rho_table,
             sample_rho_table,
             out_dir,
-            view_name,
-            list(PATIENT_BENCHMARK_COHORTS),
+            view_name + suffix,
+            list(cohorts),
             [m for m in view_models if m in set(metrics_table["model"])],
-            args.overwrite,
+            overwrite,
         )
+
+    if with_cup:
+        return
 
     # CIDriverAnalysis: pooled, matched-patient drivers of confidence vs error.
     if ci_driver_bundles:
