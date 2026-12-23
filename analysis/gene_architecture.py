@@ -10,7 +10,7 @@ import pandas as pd
 
 from analysis import estimands as est
 from analysis import plot_utils as plots
-from analysis.cohorts import PATIENT_BENCHMARK_COHORTS, PROJECT_ROOT
+from analysis.cohorts import HELD_OUT_PATIENT_COHORTS, PROJECT_ROOT
 from analysis.common import RunSettings, write_table
 from analysis.comparators import Benchmark, load_benchmark, method_path
 
@@ -37,7 +37,7 @@ _METRICS = {"gvw_rho": "\u03c1GVW", "mae": "MAE, log2(CPM+1)"}
 
 def gene_architecture_inputs() -> List[Path]:
     """Files the gene-architecture analysis reads, present or pending."""
-    return [MANE_PATH, MOUSE_READS_PATH, *[method_path("Proteus", cohort) for cohort in PATIENT_BENCHMARK_COHORTS]]
+    return [MANE_PATH, MOUSE_READS_PATH, *[method_path("Proteus", cohort) for cohort in HELD_OUT_PATIENT_COHORTS]]
 
 
 def _mouse_reads_per_kb(path: Path) -> pd.Series:
@@ -153,16 +153,16 @@ def _bin_accuracy(benchmark: Benchmark, architecture: pd.DataFrame, settings: Ru
 
 
 def run_gene_architecture(settings: RunSettings) -> List[str]:
-    """Whether held-out accuracy depends on gene architecture or on human-mouse sequence similarity (CRPC-WCDT, BLCA-RA).
+    """Whether held-out accuracy depends on gene architecture or on human-mouse sequence similarity.
 
-    One row per measure, rho-GVW and mean absolute error per bin, the two
+    One row per measure, rho-GVW and mean absolute error per bin, the three
     cohorts side by side. The patient cohorts hold no mouse DNA, so an association with the
     cross-species read density would be a trait the model learned from the
     xenograft training data.
     """
     out_dir = settings.section_dir("Validation_Patient/GeneArchitecture")
     architecture = architecture_table()
-    populations = [load_benchmark(cohort, ["Proteus"], settings.cache_dir) for cohort in PATIENT_BENCHMARK_COHORTS]
+    populations = [load_benchmark(cohort, ["Proteus"], settings.cache_dir) for cohort in HELD_OUT_PATIENT_COHORTS]
     accuracy, gene_bins = zip(*[_bin_accuracy(population, architecture, settings) for population in populations])
     table = pd.concat(accuracy, ignore_index=True)
     write_table(pd.concat(gene_bins, ignore_index=True), out_dir / "gene_bins.tsv")
@@ -172,7 +172,7 @@ def run_gene_architecture(settings: RunSettings) -> List[str]:
     labels = {}
     for (measure, label), group in table.groupby(["measure", "bin"], sort=False):
         ranges = []
-        for cohort in PATIENT_BENCHMARK_COHORTS:
+        for cohort in HELD_OUT_PATIENT_COHORTS:
             bounds = group.loc[group["cohort"].eq(cohort)].iloc[0]
             low, high = bounds["bin_min"], bounds["bin_max"]
             if pd.isna(low):
@@ -181,13 +181,13 @@ def run_gene_architecture(settings: RunSettings) -> List[str]:
             fmt = ".0f" if measure in ("exon_count", "genomic_span_bp", "exonic_bp") else ".3g"
             start, end = (format(value, ".0f" if value >= 1000 else fmt) for value in (low, high))
             ranges.append(start if low == high else f"{start}\u2013{end}")
-        labels[measure, label] = "\n".join([label, *dict.fromkeys(ranges)])
+        labels[measure, label] = "\n".join([label, *(ranges[:1] if len(set(ranges)) == 1 else ranges)])
     table["bin_label"] = [labels[measure, label] for measure, label in zip(table["measure"], table["bin"])]
     row_x_order = {MEASURES[measure]: list(pd.unique(table.loc[table["measure"] == measure, "bin_label"])) for measure in MEASURES}
     plots.interval_grid(
         table, str(out_dir / "accuracy_by_gene_architecture"), row="measure_label",
         row_order=list(MEASURES.values()), column="metric_label", column_order=list(_METRICS.values()), x="bin_label", row_x_order=row_x_order,
-        series="cohort", series_order=list(PATIENT_BENCHMARK_COHORTS),
+        series="cohort", series_order=list(HELD_OUT_PATIENT_COHORTS),
         title="Held-out accuracy by gene architecture (95% CI, patients resampled)",
     )
     matched = int(architecture[MOUSE_READS].notna().sum())

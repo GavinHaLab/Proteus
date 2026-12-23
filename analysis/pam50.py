@@ -9,11 +9,12 @@ import numpy as np
 import pandas as pd
 
 from analysis.analysis_utils import ensure_dir, MIN_CORRELATION_N, pam50_classify_genefu
+from analysis.estimands import RocCurve, bootstrap_roc
 from analysis.enrichment_utils import prepare_expression_matrix_for_scores as _prepare_expression_matrix_for_scores
 from analysis.plot_utils import confusion_matrix_heatmap, roc_gene_calling
 from analysis.common import (
     analysis_safe_name,
-    compute_score_roc_curve,
+    RunSettings,
     CROSSCOHORT_DRAW_ORDER,
     maybe,
     print_sample_name_list,
@@ -126,7 +127,7 @@ def _pam50_score_roc_by_cohort(
     pred_scores: pd.DataFrame,
     sample_meta: pd.DataFrame,
     pam50_root: str,
-    overwrite: bool,
+    settings: RunSettings,
     *,
     cohort_label: str,
     variant_name: str,
@@ -163,12 +164,12 @@ def _pam50_score_roc_by_cohort(
     dominant_truth = truth_restricted.idxmax(axis=1).map(column_to_subtype)
 
     roc_out = ensure_dir(os.path.join(pam50_root, "PAM50_ROC"))
-    cohort_order = [cohort for cohort in CROSSCOHORT_DRAW_ORDER]
+    cohort_order = [cohort for cohort in CROSSCOHORT_DRAW_ORDER if cohort in set(sample_meta["cohort"])]
     input_rows: List[Dict[str, Any]] = []
     summary_rows: List[Dict[str, Any]] = []
     for subtype_name in restricted_subtypes:
         score_column = subtype_to_column[subtype_name]
-        curves: Dict[str, Tuple] = {}
+        curves: Dict[str, RocCurve] = {}
         for cohort in cohort_order:
             cohort_samples = sample_meta.index[sample_meta["cohort"].astype(str) == cohort]
             shared = [
@@ -177,6 +178,7 @@ def _pam50_score_roc_by_cohort(
             ]
             labels: List[int] = []
             scores: List[float] = []
+            patients: List[str] = []
             for sample in shared:
                 pred_val = pd.to_numeric(
                     pd.Series([pred_scores.loc[sample, score_column]]), errors="coerce"
@@ -186,6 +188,7 @@ def _pam50_score_roc_by_cohort(
                 is_subtype = int(str(dominant_truth.loc[sample]) == subtype_name)
                 labels.append(is_subtype)
                 scores.append(float(pred_val))
+                patients.append(str(sample))
                 input_rows.append(
                     {
                         "subtype": subtype_name,
@@ -196,24 +199,22 @@ def _pam50_score_roc_by_cohort(
                         "predicted_score": float(pred_val),
                     }
                 )
-            curve = compute_score_roc_curve(labels, scores)
+            curve = bootstrap_roc(labels, scores, patients, settings.n_draws, settings.seed)
             if curve is not None:
                 curves[cohort] = curve
                 summary_rows.append(
                     {
                         "subtype": subtype_name,
                         "cohort": cohort,
-                        "auc": float(curve[2]),
-                        "n_samples": int(curve[3]),
+                        **curve.summary(),
+                        "n_samples": curve.n,
                         "n_positive": int(np.sum(labels)),
                     }
                 )
             else:
-                print(f"    [warn] Skipping PAM50 {subtype_name} ROC for {cohort}: insufficient class balance")
+                print(f"    [skip] PAM50 {subtype_name} ROC for {cohort}: insufficient class balance")
         if curves:
-            maybe(
-                roc_gene_calling,
-                overwrite,
+            roc_gene_calling(
                 curves,
                 os.path.join(roc_out, f"pam50_roc_{analysis_safe_name(subtype_name)}"),
                 title=f"PAM50 ROC — {subtype_name} vs rest ({cohort_label}, {variant_name})",
@@ -241,7 +242,7 @@ def run_pam50_analysis(
     reference_subtypes: Optional[pd.Series] = None,
     reference_label: Optional[str] = None,
     emit_truth_vs_pred_confusion: bool = True,
-    emit_score_roc: bool = False,
+    roc_settings: Optional[RunSettings] = None,
     sample_meta: Optional[pd.DataFrame] = None,
 ) -> None:
     """Run PAM50 classification and score comparisons for a cohort."""
@@ -412,13 +413,13 @@ def run_pam50_analysis(
                 fixed_square_limit=3.0,
             )
 
-            if emit_score_roc:
+            if roc_settings is not None:
                 _pam50_score_roc_by_cohort(
                     truth_scores,
                     pred_scores,
                     sample_meta if sample_meta is not None else pd.DataFrame(),
                     os.path.join(out_dir, f"PAM50{tag}"),
-                    overwrite,
+                    roc_settings,
                     cohort_label=cohort_label,
                     variant_name=variant_name,
                 )

@@ -119,6 +119,52 @@ def test_score_cell_pairs_methods_on_shared_observations(tmp_path):
     assert value("mae", "Proteus", "XGBoost")["ci_high"] < 0
 
 
+def test_native_apex_requires_complete_sample_files_and_checks_headers(tmp_path, monkeypatch):
+    monkeypatch.setattr(comparators, "HOLDOUT_ROOT", tmp_path)
+    monkeypatch.setattr(comparators, "_apex_native_samples", lambda cohort: {
+        "BC-TAN_15-109_original": "15-109", "BC-TAN_16-079_original": "16-079",
+    })
+    first, second = comparators.method_paths("APEX", "BLCA-RA")
+    first.parent.mkdir(parents=True)
+    first.write_text("gene\tBC-TAN_15-109_original\nA\t2\nB\t3\n")
+    assert comparators.load_method_matrix("APEX", "BLCA-RA") is None
+    second.write_text("gene\tBC-TAN_15-109_original\nB\t4\nA\t5\n")
+    with pytest.raises(ValueError, match="16-079_original"):
+        comparators.load_method_matrix("APEX", "BLCA-RA")
+    second.write_text("gene\tBC-TAN_16-079_original\nB\t4\nA\t5\n")
+    table = comparators.load_method_matrix("APEX", "BLCA-RA")
+    assert table.loc["A"].to_dict() == {"15-109": 2, "16-079": 5}
+
+
+def test_cup_apex_maps_subject_headers_to_matched_libraries(tmp_path, monkeypatch):
+    monkeypatch.setattr(comparators, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(comparators, "HOLDOUT_ROOT", tmp_path)
+    monkeypatch.setattr(comparators, "_apex_native_samples", comparators._apex_native_samples.__wrapped__)
+    (tmp_path / "labels").mkdir()
+    (tmp_path / "reference").mkdir()
+    (tmp_path / "labels/CUP_TFX_Subtype.tsv").write_text("sample\nlibA\nlibB\nlibC\n")
+    (tmp_path / "labels/CUP_Log2CPMplus1.tsv").write_text("gene\tlibB\tlibA\n")
+    (tmp_path / "reference/CUPS_patient_TFx.tsv").write_text(
+        "cfdna_sample_id\tsubject_id\tmapping_status\nlibB\t11\tconfirmed_public_EGA\nlibA\t22\tconfirmed_public_EGA\n"
+    )
+    raw = tmp_path / "APEX/grouped/raw"
+    raw.mkdir(parents=True)
+    for subject in (11, 22):
+        (raw / f"CUP_{subject}_k4k36_apex_expression.tsv").write_text(f"gene\tCUP_{subject}\nG\t{subject}\n")
+    assert comparators.load_method_matrix("APEX", "CUP").loc["G"].to_dict() == {"libA": 22, "libB": 11}
+
+
+def test_ci_driver_distinguishes_three_native_cohorts():
+    from analysis.ci_driver_analysis import _build_fixed_design
+
+    frame = pd.DataFrame({"cohort": cohorts.HELD_OUT_PATIENT_COHORTS, "tfx": 0.2, "gene_depth": 20.,
+                          "truth_expression": [1., 2., 3.], "training_dynamic_range": 1.})
+    design, technical, biological = _build_fixed_design(frame)
+    assert len(np.unique(design[:, technical], axis=0)) == 3
+    assert len(biological) == 2 and set(technical).isdisjoint(biological)
+    assert design[0, biological[0]] < design[-1, biological[0]]
+
+
 def test_with_cup_confusion_pools_calls_after_calibration():
     from analysis.benchmarking import _pooled_confusion
 

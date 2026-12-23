@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from analysis.estimands import RocCurve, bootstrap_roc
 from analysis.analysis_utils import (
     cohort_summary_table,
     compute_gene_variance,
@@ -60,7 +61,6 @@ from analysis.common import (
     attach_median_point_summary,
     build_prefix_map,
     build_tds_truth,
-    compute_score_roc_curve,
     crpc_ra_display_subtypes,
     DEFAULT_GOI_PC,
     DOWNSTREAM_ACTIVE_DIM_THRESHOLD,
@@ -1275,16 +1275,16 @@ def _run_collected_validation(
 
         if include_ne10_roc:
             ne10_out = ensure_dir(os.path.join(shortlist_out, "NE10_ROC"))
-            roc_cohort_order = [cohort for cohort in cohort_order if cohort != "SCLC"]
+            roc_cohort_order = [cohort for cohort in cohort_order if cohort in {"CRPC-RA", "CRPC-WCDT", "BLCA-RA"}]
 
-            def _build_ne10_curves(score_df: Optional[pd.DataFrame]) -> Tuple[Dict[str, Tuple], pd.DataFrame]:
+            def _build_ne10_curves(score_df: Optional[pd.DataFrame]) -> Tuple[Dict[str, RocCurve], pd.DataFrame]:
                 if score_df is None or "NE.10" not in score_df.index:
                     return {}, pd.DataFrame()
-                curves: Dict[str, Tuple] = {}
+                curves: Dict[str, RocCurve] = {}
                 rows: List[Dict[str, Any]] = []
                 for cd in cohort_data:
                     cohort = cd["cohort"]
-                    if cohort == "SCLC":
+                    if cohort not in roc_cohort_order:
                         continue
                     subtypes_df = cd.get("subtypes_df")
                     if subtypes_df is None or "subtype" not in subtypes_df.columns:
@@ -1298,6 +1298,7 @@ def _run_collected_validation(
 
                     labels: List[int] = []
                     scores: List[float] = []
+                    patients: List[str] = []
                     for sample in shared_samples:
                         score_val = pd.to_numeric(pd.Series([score_df.loc["NE.10", sample]]), errors="coerce").iloc[0]
                         if not np.isfinite(score_val):
@@ -1306,6 +1307,7 @@ def _run_collected_validation(
                         ne_like = int(_is_ne_like_subtype(cohort, subtype_val))
                         labels.append(ne_like)
                         scores.append(float(score_val))
+                        patients.append(str(sample))
                         rows.append({
                             "sample": sample,
                             "cohort": cohort,
@@ -1314,11 +1316,11 @@ def _run_collected_validation(
                             "NE.10_score": float(score_val),
                         })
 
-                    curve = compute_score_roc_curve(labels, scores)
+                    curve = bootstrap_roc(labels, scores, patients, args.bootstrap_draws, args.bootstrap_seed)
                     if curve is not None:
                         curves[cohort] = curve
                     else:
-                        print(f"    [warn] Skipping NE.10 ROC for {cohort}: insufficient class balance")
+                        print(f"    [skip] NE.10 ROC for {cohort}: insufficient class balance")
 
                 return curves, pd.DataFrame(rows)
 
@@ -1326,9 +1328,11 @@ def _run_collected_validation(
             if not raw_roc_df.empty:
                 raw_roc_df.to_csv(os.path.join(ne10_out, "ne10_roc_inputs_ssgsea.tsv"), sep="\t", index=False)
             if raw_curves:
-                maybe(
-                    roc_gene_calling,
-                    args.overwrite,
+                pd.DataFrame([{"cohort": cohort, "n_samples": curve.n, **curve.summary()}
+                              for cohort, curve in raw_curves.items()]).to_csv(
+                    os.path.join(ne10_out, "ne10_roc_summary_ssgsea.tsv"), sep="\t", index=False,
+                )
+                roc_gene_calling(
                     raw_curves,
                     os.path.join(ne10_out, "ne10_roc_ssgsea"),
                     title="NE.10 ROC — NE-like detection (ssGSEA enrichment score of predicted means)",
@@ -1343,7 +1347,7 @@ def _run_collected_validation(
             cohort_label=label,
             truth_wide=combined_truth,
             emit_truth_vs_pred_confusion=False,
-            emit_score_roc=True,
+            roc_settings=run_settings(args),
             sample_meta=collected_subtypes,
         )
 

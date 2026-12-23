@@ -19,7 +19,7 @@ from scipy.stats import rankdata
 __all__ = [
     "MIN_CORRELATION_N", "ACTIVITY_THRESHOLD", "DEFAULT_AOR_BOUND", "DE_PADJ", "DE_ABS_LFC", "GSEA_FDR", "aor_bound", "set_aor_bound", "BOOTSTRAP_DRAWS", "BOOTSTRAP_SEED",
     "GeneCorrelation", "gene_spearman", "truth_variance", "weighted_gene_mean", "gvw_spearman", "gvw_spearman_shared",
-    "sample_spearman", "sample_errors", "interval_coverage", "auroc", "roc_points", "youden_cut",
+    "sample_spearman", "sample_errors", "interval_coverage", "auroc", "roc_points", "youden_cut", "RocCurve", "bootstrap_roc",
     "aor_calls", "threshold_calls", "call_metrics",
     "ClusterDesign", "cluster_design", "draw_clusters", "draw_columns", "draws_frame",
     "paired_cluster_bootstrap", "unit_means", "bootstrap_unit_means", "bootstrap_unit_ratios", "available_workers",
@@ -388,6 +388,69 @@ def draw_columns(design: ClusterDesign, cluster_draw: np.ndarray) -> np.ndarray:
     onto one label.
     """
     return np.concatenate([design.members[cluster] for cluster in cluster_draw])
+
+
+@dataclass(frozen=True)
+class RocCurve:
+    fpr: np.ndarray
+    tpr: np.ndarray
+    auc: float
+    n: int
+    ci_low: float
+    ci_high: float
+    grid: np.ndarray
+    tpr_low: np.ndarray
+    tpr_high: np.ndarray
+    n_units: int
+    n_draws_attempted: int
+    n_draws_valid: int
+
+    def summary(self) -> Dict[str, float]:
+        return {
+            "auc": self.auc, "auc_ci_low": self.ci_low, "auc_ci_high": self.ci_high,
+            "n_units": self.n_units, "n_draws_attempted": self.n_draws_attempted, "n_draws_valid": self.n_draws_valid,
+        }
+
+
+def bootstrap_roc(
+    labels: Sequence[int] | np.ndarray, scores: Sequence[float] | np.ndarray, patients: Sequence[str] | np.ndarray,
+    n_draws: int, seed: int,
+) -> Optional[RocCurve]:
+    """Percentile AUC interval and pointwise TPR limits from the same patient draws."""
+    y, score, units = np.asarray(labels), np.asarray(scores, dtype=float), np.asarray(patients)
+    if y.ndim != 1 or y.shape != score.shape or y.shape != units.shape:
+        raise ValueError("ROC needs one label, score and patient ID per observation.")
+    finite = np.isfinite(score) & np.isfinite(y)
+    y, score, units = y[finite], score[finite], units[finite]
+    if y.size < 3 or np.unique(y).size < 2:
+        return None
+    if not np.isin(y, [0, 1]).all() or pd.isna(units).any():
+        raise ValueError("ROC requires binary labels and nonmissing patient IDs.")
+    # Sort once. Multiplying each patient's rows by its draw multiplicity is
+    # equivalent to resampling whole libraries, including all tied scores.
+    ids, inverse = np.unique(units, return_inverse=True)
+    design = cluster_design(ids, ["patient"] * len(ids))
+    order = np.argsort(-score, kind="stable")
+    last = np.r_[np.flatnonzero(np.diff(score[order])), y.size - 1]
+    positive = y[order].astype(bool)
+    inverse = inverse[order]
+    grid = np.linspace(0., 1., 101)
+    areas, curves = [], []
+    for draw in draw_clusters(design, n_draws, seed):
+        weights = np.bincount(draw, minlength=len(ids))[inverse]
+        tp = np.cumsum(weights * positive)[last]
+        fp = np.cumsum(weights * ~positive)[last]
+        if not tp[-1] or not fp[-1]:
+            continue
+        x, z = np.r_[0., fp / fp[-1]], np.r_[0., tp / tp[-1]]
+        areas.append(np.sum(np.diff(x) * (z[1:] + z[:-1])) / 2)
+        curves.append(np.interp(grid, x, z))
+    if not areas:
+        raise ValueError(f"No two-class ROC resamples among {n_draws} patient draws.")
+    low, high = np.percentile(areas, [2.5, 97.5])
+    lower, upper = np.percentile(curves, [2.5, 97.5], axis=0)
+    return RocCurve(*roc_points(y, score), auroc(y, score)[0], len(y), low, high, grid, lower, upper,
+                    len(ids), n_draws, len(areas))
 
 
 def draws_frame(design: ClusterDesign, draws: np.ndarray) -> pd.DataFrame:

@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from scipy.stats import spearmanr
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import roc_auc_score, roc_curve
 
 from analysis import estimands as est
 
@@ -72,6 +72,27 @@ def test_auroc_is_undefined_for_one_class_and_handles_ties():
     false_positive_rate, true_positive_rate = est.roc_points(labels, scores)
     assert np.trapezoid(true_positive_rate, false_positive_rate) == pytest.approx(area, abs=1e-12)
     assert est.roc_points(np.ones(4, dtype=bool), np.arange(4.0))[0].size == 0
+
+
+def test_roc_bands_and_auc_use_whole_patient_draws_and_keep_score_ties():
+    labels = np.array([0, 1, 0, 1, 1, 0, 1])
+    scores = np.array([.5, .5, .5, .9, .3, .6, np.nan])
+    patients = np.array(["b", "a", "b", "a", "c", "c", "d"])
+    curve = est.bootstrap_roc(labels, scores, patients, 80, 42)
+    assert curve is not None and curve.n_units == 3 and curve.n == 6
+    assert curve.auc == pytest.approx(roc_auc_score(labels[:6], scores[:6]))
+    areas, bands = [], []
+    for draw in np.random.default_rng(42).choice(["a", "b", "c"], size=(80, 3)):
+        rows = np.concatenate([np.flatnonzero(patients == unit) for unit in draw])
+        if np.unique(labels[rows]).size == 1:
+            continue
+        areas.append(roc_auc_score(labels[rows], scores[rows]))
+        fpr, tpr, _ = roc_curve(labels[rows], scores[rows], drop_intermediate=False)
+        bands.append(np.interp(curve.grid, fpr, tpr))
+    assert curve.n_draws_valid == len(areas) < 80
+    np.testing.assert_allclose([curve.ci_low, curve.ci_high], np.percentile(areas, [2.5, 97.5]))
+    np.testing.assert_allclose([curve.tpr_low, curve.tpr_high], np.percentile(bands, [2.5, 97.5], axis=0))
+    assert est.bootstrap_roc(np.ones(7), scores, patients, 80, 42) is None
 
 
 def test_activity_and_aor_boundaries():

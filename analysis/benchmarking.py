@@ -23,6 +23,7 @@ from analysis.analysis_utils import (
     load_holdout_predictions_proteus_full,
     load_pdx_truth_for_phs,
     load_truth,
+    load_subtypes,
     mdn_activity_odds_ratio_wide,
     onoff_rates,
     parse_phs_sample,
@@ -416,33 +417,12 @@ _ROC_GENE_SETS = {
 }
 
 
-def _compute_roc_for_model(
-    truth_flat: np.ndarray,
-    pred_flat: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, float]:
-    """Compute ROC curve for binary on/off classification.
-
-    truth_flat and pred_flat are 1-D arrays of matching length.
-    Binary labels: truth >= threshold → on (1), else off (0).
-    """
-    from sklearn.metrics import roc_curve, roc_auc_score
-
-    y_true = (truth_flat >= ONOFF_THRESHOLD).astype(int)
-    # One observed class carries no discrimination information: undefined, not 0.5.
-    if y_true.sum() == 0 or y_true.sum() == len(y_true):
-        return np.array([]), np.array([]), float("nan")
-
-    auc = roc_auc_score(y_true, pred_flat)
-    fpr, tpr, _ = roc_curve(y_true, pred_flat)
-    return fpr, tpr, auc
-
-
 def _shared_roc_pair_arrays(
     truth_wide: pd.DataFrame,
     model_preds: Dict[str, pd.DataFrame],
     common_genes: Sequence[str],
     model_order: Sequence[str],
-) -> Tuple[List[str], np.ndarray, Dict[str, np.ndarray]]:
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, np.ndarray]]:
     """Align ROC comparisons to the largest finite intersection across models."""
     comparable_models = [
         model_name
@@ -450,7 +430,7 @@ def _shared_roc_pair_arrays(
         if model_name in model_preds
     ]
     if not comparable_models:
-        return [], np.array([], dtype=np.float64), {}
+        return np.array([]), np.array([]), {}
 
     common_samples = [
         sample
@@ -463,7 +443,7 @@ def _shared_roc_pair_arrays(
         if all(gene_name in model_preds[model_name].index for model_name in comparable_models)
     ]
     if len(common_samples) < 3 or len(aligned_genes) < 5:
-        return [], np.array([], dtype=np.float64), {}
+        return np.array([]), np.array([]), {}
 
     truth_block = truth_wide.loc[aligned_genes, common_samples].to_numpy(dtype=np.float64)
     valid = np.isfinite(truth_block)
@@ -474,33 +454,25 @@ def _shared_roc_pair_arrays(
         valid &= np.isfinite(pred_block)
 
     if int(valid.sum()) < 10:
-        return [], np.array([], dtype=np.float64), {}
+        return np.array([]), np.array([]), {}
 
     truth_flat = truth_block[valid]
     pred_flat_map = {
         model_name: pred_block[valid]
         for model_name, pred_block in pred_blocks.items()
     }
-    return comparable_models, truth_flat, pred_flat_map
+    return np.asarray(common_samples)[np.nonzero(valid)[1]], truth_flat, pred_flat_map
 
 
 def _run_roc_gene_calling(
     truth_wide: pd.DataFrame,
     model_preds: Dict[str, pd.DataFrame],
-    proteus_mdn: Dict[str, Dict[str, Optional[pd.DataFrame]]],
+    settings: RunSettings,
     out_dir: str,
-    overwrite: bool,
     model_order: Sequence[str],
     cohort: str,
 ) -> None:
-    """Compute and plot ROC curves for on/off gene calling.
-
-    Parameters
-    ----------
-    proteus_mdn : dict
-        ``{model_name: {mdn_key: wide_df_or_none}}`` for Proteus models with
-        full MDN parameter outputs.
-    """
+    """Resample patients with all their genes on the shared ROC population."""
     for gs_display, gs_key in _ROC_GENE_SETS.items():
         if not gene_list_available(gs_key):
             continue
@@ -511,9 +483,8 @@ def _run_roc_gene_calling(
                   f"overlap with truth")
             continue
 
-        roc_curves: Dict[str, Tuple[np.ndarray, np.ndarray, float]] = {}
-
-        comparable_models, shared_truth_flat, shared_pred_flat = _shared_roc_pair_arrays(
+        roc_curves: Dict[str, est.RocCurve] = {}
+        patients, shared_truth_flat, shared_pred_flat = _shared_roc_pair_arrays(
             truth_wide,
             model_preds,
             common_genes,
@@ -521,22 +492,19 @@ def _run_roc_gene_calling(
         )
         shared_n = int(len(shared_truth_flat))
 
-        for model_name in comparable_models:
-            fpr, tpr, auc = _compute_roc_for_model(
-                shared_truth_flat,
-                shared_pred_flat[model_name],
-            )
-            if not np.isfinite(auc):
+        for model_name, scores in shared_pred_flat.items():
+            curve = est.bootstrap_roc(shared_truth_flat >= ONOFF_THRESHOLD, scores, patients, settings.n_draws, settings.seed)
+            if curve is None:
                 print(f"    ROC {gs_display}: {model_name} undefined (one activity class among {shared_n} pairs)")
                 continue
-            roc_curves[model_name] = (fpr, tpr, auc, shared_n)
+            roc_curves[model_name] = curve
 
         if roc_curves:
-            maybe(roc_gene_calling, overwrite,
-                   roc_curves,
-                   os.path.join(out_dir, f"ROC_{gs_display}_{cohort}"),
-                   title=f"ROC Gene On/Off — {gs_display} ({cohort})",
-                   model_order=list(model_order))
+            stem = os.path.join(out_dir, f"ROC_{gs_display}_{cohort}")
+            pd.DataFrame([{"model": model, "n_pairs": curve.n, **curve.summary()} for model, curve in roc_curves.items()]).to_csv(
+                f"{stem}.tsv", sep="\t", index=False,
+            )
+            roc_gene_calling(roc_curves, stem, title=f"ROC Gene On/Off — {gs_display} ({cohort})", model_order=list(model_order))
 
         print(f"    ROC {gs_display}: {len(roc_curves)} curves")
 
@@ -687,7 +655,7 @@ def _score_patient_models(
 
 
 def run_benchmarking_panft(args: argparse.Namespace) -> None:
-    """Benchmarking_Patient: CRPC-WCDT and BLCA-RA at original depth, then the bootstrap sub-analyses.
+    """Benchmarking_Patient: native holdouts, then the bootstrap sub-analyses.
 
     The panels compare every registered method on one set of gene-sample
     pairs, per cohort; the paired
@@ -715,7 +683,13 @@ def run_benchmarking_panft(args: argparse.Namespace) -> None:
 
     inputs = benchmark_inputs("Patient_Estimates_withCUP")
     missing = [path for path in inputs if not path.exists()]
-    for path in missing:
+    pending_apex = set(method_paths("APEX", "CUP")).intersection(missing)
+    if pending_apex:
+        warn_missing_input(
+            f"APEX CUP: {len(pending_apex)} RNA-matched native files pending for COMPLETE_withCUP and SUBSET_withCUP",
+            min(pending_apex),
+        )
+    for path in sorted(set(missing) - pending_apex):
         warn_missing_input("Benchmarking_Patient COMPLETE_withCUP and SUBSET_withCUP", path)
     if not missing:
         run_section("Benchmarking_Patient/COMPLETE_withCUP", run_with_cup, lambda: inputs, settings)
@@ -726,13 +700,14 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
     out_dir = section_results_dir("Benchmarking_Patient")
     cohorts = HELD_OUT_PATIENT_COHORTS if with_cup else PATIENT_BENCHMARK_COHORTS
     suffix = "_withCUP" if with_cup else ""
-    overwrite = with_cup or args.overwrite
+    # An invalidated manifest must refresh existing figures as well as tables.
+    overwrite = True
 
     subset_view_models = tuple(benchmark_model_views().get("SUBSET", ()))
     pooled_threshold_pairs: Dict[str, Dict[str, List[np.ndarray]]] = {}
     confusion_rows: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
 
-    # Pooled uncertainty-vs-residual arrays across both patient cohorts.
+    # Pooled uncertainty-vs-residual arrays across the native holdouts.
     pooled_ci_width: List[np.ndarray] = []
     pooled_ci_abs_residual: List[np.ndarray] = []
     pooled_abs_aor: List[np.ndarray] = []
@@ -754,20 +729,21 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
     # (matched, restricted patient sets pooled across cohorts after the loop).
     ci_driver_bundles: Dict[str, Dict[str, Any]] = {}
 
-    for cohort in cohorts:
+    for cohort in HELD_OUT_PATIENT_COHORTS:
+        diagnostics_only = cohort not in cohorts
         print(f"\n  ── Cohort: {cohort} ──")
 
         # Load truth
         truth_path = PROJECT_ROOT / "labels" / f"{cohort}_Log2CPMplus1.tsv"
         require_existing_path(truth_path, description=f"Benchmarking_Patient truth for {cohort}")
         truth_wide = load_truth(cohort)
-        subtypes_df = None if cohort == "CUP" else load_filtered_subtypes_for_reference(
+        subtypes_df = load_subtypes("CUP") if cohort == "CUP" else load_filtered_subtypes_for_reference(
             cohort,
             truth_wide.columns,
             minimum_tfx=args.minimum_tfx,
             report_context=f"Benchmarking_Patient {cohort}",
         )
-        keep_samples = list(subtypes_df.index) if args.minimum_tfx > 0.0 and subtypes_df is not None else None
+        keep_samples = list(subtypes_df.index) if cohort != "CUP" and args.minimum_tfx > 0.0 and subtypes_df is not None else None
         if keep_samples is not None:
             truth_wide = filter_wide_to_samples(truth_wide, keep_samples)
             if truth_wide is not None and truth_wide.shape[1] == 0:
@@ -781,18 +757,21 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
         # Collect model predictions for this cohort, in registry order
         model_preds: Dict[str, pd.DataFrame] = {}
         proteus_mdn: Dict[str, Dict[str, Optional[pd.DataFrame]]] = {}
-        for model_name in BENCHMARK_COMPLETE_MODELS:
+        for model_name in (["Proteus"] if diagnostics_only else BENCHMARK_COMPLETE_MODELS):
             if model_name in BASELINES:
                 continue
             paths = method_paths(model_name, cohort)
             if not paths:
                 continue
             path = paths[0]
-            if not path.exists():
-                warn_missing_input(f"Benchmarking_Patient {model_name} predictions for {cohort}", path)
+            absent = [item for item in paths if not item.is_file()]
+            if absent:
+                warn_missing_input(f"Benchmarking_Patient {model_name} predictions for {cohort}", absent[0])
                 continue
             if METHODS[model_name].reader != "proteus":
                 pred = load_method_matrix(model_name, cohort)
+                if pred is None:
+                    raise FileNotFoundError(f"{model_name} {cohort}: missing prediction input after preflight")
                 if METHODS[model_name].reader == "epic" and cohort in _PANFT_EPIC_CLEANERS:
                     pred.columns = _PANFT_EPIC_CLEANERS[cohort](pred.columns)
                 apply_prefix_map(pred, pmap)
@@ -832,11 +811,12 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
             continue
 
         # A missing COMPLETE-only score must not remove a SUBSET observation.
-        call_preds = model_preds.copy()
-        _add_benchmark_baselines(truth_wide, call_preds)
-        for key, rows in _view_confusion_rows(truth_wide, call_preds, proteus_mdn, cohort).items():
-            confusion_rows.setdefault(key, []).extend(rows)
-        del call_preds
+        if not diagnostics_only:
+            call_preds = model_preds.copy()
+            _add_benchmark_baselines(truth_wide, call_preds)
+            for key, rows in _view_confusion_rows(truth_wide, call_preds, proteus_mdn, cohort).items():
+                confusion_rows.setdefault(key, []).extend(rows)
+            del call_preds
 
         # Restrict truth and every model to the single sample set common to all
         # models, so each model is scored on identical patients. Without this,
@@ -894,40 +874,11 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
                 "tfx": pd.to_numeric(subtypes_df["tfx"], errors="coerce").reindex(common_samples),
             }
 
-        # The uncertainty-versus-residual panels below describe Proteus alone and keep every pair it predicts;
-        # the model comparisons use the pairs shared by all models.
-        proteus_truth_wide = truth_wide
-        proteus_pred_wide = model_preds.get("Proteus")
-        truth_wide, model_preds = _shared_benchmark_universe(truth_wide, model_preds)
-        _add_benchmark_baselines(truth_wide, model_preds)
-
-        metric_rows, gene_rho_rows, sample_rho_rows, intervals = _score_patient_models(
-            cohort, truth_wide, model_preds, [cohort] * truth_wide.shape[1], settings,
-        )
-        all_metrics_rows += metric_rows
-        all_gene_rho_rows += gene_rho_rows
-        all_sample_rho_rows += sample_rho_rows
-        if intervals is not None:
-            interval_tables.append(intervals)
-
-        # ROC on/off gene calling (per cohort)
-        for view_name, view_models in benchmark_model_views().items():
-            view_order = _call_view_models(view_name, view_models, model_preds)
-            view_preds = {m: model_preds[m] for m in view_order}
-            _run_roc_gene_calling(
-                truth_wide,
-                view_preds,
-                {m: proteus_mdn[m] for m in view_order if m in proteus_mdn},
-                ensure_dir(os.path.join(out_dir, view_name + suffix)),
-                overwrite,
-                view_order,
-                cohort,
-            )
-
         # Accumulate CI-width / |residual| pairs from Proteus for this cohort.
         # Uses the canonical "Proteus" model (full CI tables required).
         _proteus_mdn_tables = proteus_mdn.get("Proteus", {})
-        _proteus_pred = None if with_cup else proteus_pred_wide
+        proteus_truth_wide = truth_wide
+        _proteus_pred = None if with_cup else _ci_pred
         if (
             _proteus_pred is not None
             and _proteus_mdn_tables.get("ci_lo_wide") is not None
@@ -1017,6 +968,26 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
                 pooled_abs_aor.append(np.abs(_aor)[_valid_aor])
                 pooled_aor_abs_residual.append(np.abs(_t_aor - _p_aor)[_valid_aor])
                 _pooled_gene_labels_aor.append(_gene_labels_aor_2d[_valid_aor])
+
+        if diagnostics_only:
+            continue
+        truth_wide, model_preds = _shared_benchmark_universe(truth_wide, model_preds)
+        _add_benchmark_baselines(truth_wide, model_preds)
+        metric_rows, gene_rho_rows, sample_rho_rows, intervals = _score_patient_models(
+            cohort, truth_wide, model_preds, [cohort] * truth_wide.shape[1], settings,
+        )
+        all_metrics_rows += metric_rows
+        all_gene_rho_rows += gene_rho_rows
+        all_sample_rho_rows += sample_rho_rows
+        if intervals is not None:
+            interval_tables.append(intervals)
+
+        for view_name, view_models in benchmark_model_views().items():
+            view_order = _call_view_models(view_name, view_models, model_preds)
+            _run_roc_gene_calling(
+                truth_wide, model_preds, settings, ensure_dir(os.path.join(out_dir, view_name + suffix)),
+                view_order, cohort,
+            )
 
         for gs_display, gs_key in _ROC_GENE_SETS.items():
             if not gene_list_available(gs_key):
@@ -1111,11 +1082,11 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
                 )
                 maybe(
                     ci_width_vs_absolute_residual_scatter,
-                    args.overwrite,
+                    overwrite,
                     _xv,
                     _yv,
                     _scatter_stem,
-                    title=f"CI Width vs |Residual| — {_subset_label.replace('PctMostVariable', '% Most Variable')}  (CRPC-WCDT + BLCA-RA, Proteus)",
+                    title=f"CI Width vs |Residual| — {_subset_label.replace('PctMostVariable', '% Most Variable')}  (CRPC-WCDT + BLCA-RA + CUP, Proteus)",
                     x_label="90% CI width",
                     fit_label="Linear fit",
                     x_max=8.0,
@@ -1144,11 +1115,11 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
                 )
                 maybe(
                     ci_width_vs_absolute_residual_scatter,
-                    args.overwrite,
+                    overwrite,
                     _xv,
                     _yv,
                     _scatter_stem,
-                    title=f"|AOR| vs |Residual| — {_subset_label.replace('PctMostVariable', '% Most Variable')}  (CRPC-WCDT + BLCA-RA, Proteus)",
+                    title=f"|AOR| vs |Residual| — {_subset_label.replace('PctMostVariable', '% Most Variable')}  (CRPC-WCDT + BLCA-RA + CUP, Proteus)",
                     x_label="|Activity odds ratio|",
                     fit_label="Linear fit",
                     x_max=10.0,
@@ -1216,7 +1187,7 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
             run_ci_driver_analysis(
                 ci_driver_bundles,
                 ensure_dir(os.path.join(out_dir, "CIDriverAnalysis")),
-                overwrite=args.overwrite,
+                overwrite=overwrite,
             )
         except FileNotFoundError as error:
             # The driver analysis reads the compiled TDS training stores, which may live on another filesystem.

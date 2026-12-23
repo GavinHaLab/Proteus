@@ -544,7 +544,7 @@ def crosscohort_score_scatter(
         if status_text in {"validation", "cv", "oof"}:
             marker = "o"
         elif status_text == "holdout":
-            marker = "D"
+            marker = "s" if group_name == "CUP" else "D"
         else:
             marker = default_marker
         is_highlighted = sample_key in highlighted_set
@@ -677,7 +677,7 @@ def crosscohort_score_scatter(
         metric_text = f"Pearson r = NA\nSpearman ρ = NA\nn = {n_corr}"
     handles = [
         plt.Line2D(
-            [0], [0], marker="o", color="w", label=group_name,
+            [0], [0], marker="s" if group_name == "CUP" else "o", color="w", label=group_name,
             markerfacecolor=color, markeredgecolor="black", markersize=8,
         )
         for group_name, color in sorted(

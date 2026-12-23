@@ -11,7 +11,7 @@ import pandas as pd
 from analysis import estimands as est
 from analysis import plot_utils as plots
 from analysis.analysis_utils import load_truth
-from analysis.cohorts import PATIENT_BENCHMARK_COHORTS, TDS_FOLDS, TDS_SPLIT_PATH, load_tds_split, reserved_crpc_ra_patients
+from analysis.cohorts import HELD_OUT_PATIENT_COHORTS, TDS_FOLDS, TDS_SPLIT_PATH, load_tds_split, reserved_crpc_ra_patients
 from analysis.common import RunSettings, write_table
 from analysis.comparators import HOLDOUT_ROOT, load_benchmark, load_oof_fields, load_proteus_fields, method_path, tds_fold_prediction_path
 
@@ -24,7 +24,7 @@ def interval_coverage_inputs() -> List[Path]:
     """Files the coverage table reads, present or pending."""
     return [
         TDS_SPLIT_PATH, _CRPC_RA_PREDICTIONS, *[tds_fold_prediction_path(fold) for fold in TDS_FOLDS],
-        *[method_path("Proteus", dataset) for dataset in (*PATIENT_BENCHMARK_COHORTS, "PHS")],
+        *[method_path("Proteus", dataset) for dataset in (*HELD_OUT_PATIENT_COHORTS, "PHS")],
     ]
 
 
@@ -87,7 +87,7 @@ def run_interval_coverage(settings: RunSettings) -> List[str]:
             {"population": "CRPC-RA (Pluvicto overlap, reserved)", "predictions": "frozen full TDS model", "condition": "original"}, settings,
         ))
 
-    for dataset in (*PATIENT_BENCHMARK_COHORTS, "PHS"):
+    for dataset in (*HELD_OUT_PATIENT_COHORTS, "PHS"):
         benchmark = load_benchmark(dataset, ["Proteus"], settings.cache_dir, with_proteus_fields=True)
         keys = benchmark.samples[["target_depth", "target_tfx"]]
         for (depth, tfx), positions in keys.groupby(["target_depth", "target_tfx"], dropna=False).indices.items():

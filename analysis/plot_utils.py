@@ -26,7 +26,7 @@ from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
 
-from analysis.estimands import DE_ABS_LFC, DE_PADJ, GSEA_FDR, aor_bound, aor_calls
+from analysis.estimands import DE_ABS_LFC, DE_PADJ, GSEA_FDR, RocCurve, aor_bound, aor_calls
 import seaborn as sns
 from scipy.stats import kstest, pearsonr, spearmanr
 
@@ -73,6 +73,7 @@ __all__ = [
     'plot_reliability_weights',
     'plot_retention_curve',
     'roc_gene_calling',
+    'draw_roc',
     'sample_expression_kde',
     'sample_scatter',
     'seeded_strip_jitter',
@@ -102,6 +103,7 @@ _CROSSCOHORT_DRAW_ORDER: Tuple[str, ...] = (
     "SCLC",
     "CRPC-WCDT",
     "BLCA-RA",
+    "CUP",
 )
 _CROSSCOHORT_DRAW_PRIORITY: Dict[str, int] = {
     cohort_name: idx for idx, cohort_name in enumerate(_CROSSCOHORT_DRAW_ORDER)
@@ -712,7 +714,7 @@ def gene_target_scatter(
             seen.add(subtype)
             seen_colors[subtype] = color
             if "status" in subtypes_df.columns and subtypes_df.loc[sample, "status"] == "holdout":
-                marker = "D"
+                marker = "s" if subtype == "CUP" else "D"
         elif "gene_tumor_scatters_Targets_CRPC" in name:
             subtype = "Mixed"
             color = _MIXED_TARGET_SCATTER_COLOR
@@ -750,7 +752,7 @@ def gene_target_scatter(
             key=lambda subtype_name: (_crosscohort_priority(subtype_name), str(subtype_name)),
         )
         handles = [
-            plt.Line2D([0], [0], marker="o", color="w",
+            plt.Line2D([0], [0], marker="s" if s == "CUP" else "o", color="w",
                        markerfacecolor=seen_colors.get(s, pal.get(s, "#999999")), markersize=8, label=s)
             for s in ordered_seen
         ]
@@ -3043,7 +3045,7 @@ def clinical_correlation_scatter(
                 else np.nan
             )
             marker = (
-                "D"
+                "s" if group_name == "CUP" else "D"
                 if "status" in meta.columns and str(meta.loc[sample_name, "status"]) == "holdout"
                 else "o"
             )
@@ -3098,7 +3100,7 @@ def clinical_correlation_scatter(
     if seen_groups:
         handles = [
             plt.Line2D(
-                [0], [0], marker="o", color="w", label=group_name,
+                [0], [0], marker="s" if group_name == "CUP" else "o", color="w", label=group_name,
                 markerfacecolor=color, markeredgecolor="black", markersize=8,
             )
             for group_name, color in sorted(seen_groups.items())
@@ -3131,8 +3133,15 @@ def clinical_correlation_scatter(
 # ROC — on/off gene calling
 # ---------------------------------------------------------------------------
 
+def draw_roc(ax: Axes, curve: RocCurve, label: str, color: str, linewidth: float) -> None:
+    """The shaded band is pointwise, not a simultaneous confidence region."""
+    ax.fill_between(curve.grid, curve.tpr_low, curve.tpr_high, color=color, alpha=0.12, linewidth=0)
+    ax.plot(curve.fpr, curve.tpr, color=color, lw=linewidth, zorder=2,
+            label=f"{label} (AUC={curve.auc:.3f}, 95% CI {curve.ci_low:.3f}–{curve.ci_high:.3f}, n={curve.n:,})")
+
+
 def roc_gene_calling(
-    roc_curves: Dict[str, Tuple],
+    roc_curves: Mapping[str, RocCurve],
     name: str,
     *,
     title: str = "ROC — Gene On/Off Calling",
@@ -3143,8 +3152,7 @@ def roc_gene_calling(
     Parameters
     ----------
     roc_curves : dict
-        ``{model_name: (fpr, tpr, auc, n)}`` where fpr/tpr are arrays,
-        auc is a float, and n is the number of gene-sample pairs tested.
+        Observed curves and patient-bootstrap intervals by model or cohort.
     name : str
         Output path (without .pdf extension).
     title : str
@@ -3167,20 +3175,9 @@ def roc_gene_calling(
     ordered.extend(remaining)
 
     for model in ordered:
-        entry = roc_curves[model]
-        fpr, tpr, auc_val = entry[0], entry[1], entry[2]
-        n_tested = entry[3] if len(entry) > 3 else None
         color = cmap.get(model, "#888888")
         lw = 2.5 if "Proteus" in model else 1.8
-
-        # Legend label: AUC + n
-        lbl = f"{model} (AUC={auc_val:.3f}"
-        if n_tested is not None:
-            lbl += f", n={n_tested:,}"
-        lbl += ")"
-
-        ax.plot(fpr, tpr, color=color, lw=lw,
-                label=lbl, zorder=2)
+        draw_roc(ax, roc_curves[model], model, color, lw)
 
     ax.set_xlabel("False Positive Rate", fontsize=11)
     ax.set_ylabel("True Positive Rate", fontsize=11)
@@ -3188,12 +3185,13 @@ def roc_gene_calling(
     ax.set_ylim([0.0, 1.0])
     _set_explicit_ticks(ax, x_ticks=tick_values, y_ticks=tick_values)
     ax.set_title(title, fontsize=13, fontweight="bold")
-    ax.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=8, framealpha=0.9)
+    legend = ax.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=8, framealpha=0.9)
+    legend.set_in_layout(False)
     ax.grid(True, alpha=0.2)
     ax.set_box_aspect(1)
 
-    fig.tight_layout(rect=[0.0, 0.0, 0.82, 1.0])
-    fig.savefig(f"{name}.pdf", bbox_inches="tight")
+    fig.tight_layout()
+    fig.savefig(f"{name}.pdf", bbox_inches="tight", bbox_extra_artists=[legend])
     plt.close(fig)
 
 
@@ -3769,7 +3767,7 @@ def ci_width_vs_absolute_residual_scatter(
 #
 # Each function below writes ``<name>.pdf`` beside ``<name>.tsv`` holding
 # exactly the numbers drawn. Cohort markers follow the benchmark panels:
-# circles for CRPC-WCDT, diamonds for BLCA-RA.
+# circles for CRPC-WCDT, diamonds for BLCA-RA, squares for CUP.
 # ---------------------------------------------------------------------------
 
 COHORT_MARKERS: Dict[str, str] = {"CRPC-WCDT": "o", "BLCA-RA": "D", "PHS": "s", "CUP": "s"}

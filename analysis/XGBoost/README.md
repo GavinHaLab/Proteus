@@ -23,7 +23,7 @@ From the repository root, in the `proteus` environment, on a GPU:
 ```bash
 python -m analysis.XGBoost.tune    --features scalars --hours 24
 python -m analysis.XGBoost.train   --features scalars
-python -m analysis.XGBoost.predict --features scalars --datasets PHS CRPC-WCDT BLCA-RA PHA
+python -m analysis.XGBoost.predict --features scalars --datasets PHS CRPC-WCDT BLCA-RA CUP PHA
 ```
 
 and the same three with `--features full` (`--hours 48`). Rerunning `tune`

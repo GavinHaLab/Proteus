@@ -40,8 +40,8 @@ CRPC_RA_PLUVICTO_KEY_PATH = PROJECT_ROOT / "reference" / "CRPC-RA-Pluvicto_key.t
 # Sequenced depth of every library, exported from data/CohortSummaries.xlsx (the source of Supplementary Table 1).
 WGS_DEPTH_PATH = PROJECT_ROOT / "reference" / "WGS_depth.tsv"
 
+# Only these two cohorts have PHA titrations and enter the original two-cohort views.
 PATIENT_BENCHMARK_COHORTS = ("CRPC-WCDT", "BLCA-RA")
-# Every patient cohort with tumor RNA that no TDS model trained on; the comparator methods were run on the first two only.
 HELD_OUT_PATIENT_COHORTS = (*PATIENT_BENCHMARK_COHORTS, "CUP")
 PDX_TRAINING_COHORTS = ("PC-PDX", "SCLC-PDX")
 PATIENT_TRAINING_COHORTS = ("CRPC-RA", "SCLC")
@@ -204,7 +204,7 @@ def _pdx_cohort_by_line() -> Dict[str, str]:
 def condition_table(samples: Sequence[str], cohort: Optional[str] = None) -> pd.DataFrame:
     """One row per benchmark sample: protocol, cohort, biological unit, donor, target and achieved condition.
 
-    Covers CRPC-WCDT and BLCA-RA patients, their downsampled and admixed
+    Covers native CUP, CRPC-WCDT and BLCA-RA patients, the latter two cohorts' downsampled and admixed
     descendants, and the PHS mixtures. ``unit`` is the RNA label column of the parent (patient or xenograft
     line) and is the cluster resampled by every bootstrap. Target values come
     from the sample name; achieved values are measurements and stay missing

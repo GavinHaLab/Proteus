@@ -78,8 +78,7 @@ VALIDATION_PATIENT_HOLDOUT_PATHS: Dict[str, str] = {
     "CRPC-WCDT": "results_holdout/BioDVN/CRPC-WCDT/predictions_tumor.tsv",
     "BLCA-RA": "results_holdout/BioDVN/BLCA-RA/predictions_tumor.tsv",
 }
-# CUP patients with matched tumor RNA join the cross-cohort panels as held-out samples;
-# every other CUP analysis is in Validation_Patient/CUP.
+# CUP joins CrossCohort through its own RNA-matched loader, without the TFx filter.
 VALIDATION_CUP_PATH: str = "results_holdout/BioDVN/CUP/predictions_tumor.tsv"
 
 

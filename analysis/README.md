@@ -63,7 +63,8 @@ The `Audit` group writes these tables and fails if any independence check fails.
   out-of-fold CRPC-RA patients with eight reserved patients with frozen
   end-stage predictions and matched RNA. This gives 42 CRPC-RA and 87
   CrossCohort patients for heatmaps, metrics, shortlist ssGSEA and PAM50.
-  Circles denote out-of-fold predictions and diamonds frozen predictions;
+  In CrossCohort scatters circles denote out-of-fold predictions, diamonds
+  frozen predictions and squares the frozen CUP predictions;
   color still denotes cohort or phenotype. Each gene, IHC assay and
   phenotype-specific panel requires its own measured values or labels.
   Discovery's NE.10 ROC uses the same CRPC-RA prediction sources. Training,
@@ -89,6 +90,10 @@ The `Audit` group writes these tables and fails if any independence check fails.
   (`APEX/grouped/natives/`), which is read together with `admixtures/`.
   `DepthTFx` scores the admixtures only, where depth and tumor fraction are
   both set by construction; the downsampled libraries enter `PanelSize`.
+  Neither analysis includes CUP. At native depth and TFx, the matched
+  held-out population is CRPC-WCDT, BLCA-RA and CUP (13 + 8 + 8 patients).
+  Ablations, the uncertainty/residual plots, CIDriverAnalysis, gene
+  architecture and PI90 coverage include CUP independently of APEX.
 - **PHA grid.** 21 patients × 4 donors × 3 tumor fractions × 3 depths = 756
   cells; 744 exist. The 12 absent cells are BLCA-RA 19-022 at 10%, whose own
   tumor fraction (8.2%) is below that target. Comparisons across cells are
@@ -174,11 +179,11 @@ entry and its name in those views.
 | `Proteus_NoSeq` / `Proteus_OnlySeq` | as named (the sequence-only model receives no scalar) | log2(CPM+1) | all |
 | `Proteus_ScalarsOnly` / `Proteus_SignalsOnly` / `Proteus_SignalsTSS` | regional and reference scalars alone; spatial tracks with the reference scalars; spatial tracks with the TSS and reference scalars | log2(CPM+1) | all |
 | `Proteus_Point` | the full inputs with a deterministic point head; scored as a point estimate only | log2(CPM+1) | all |
-| `XGBoost` | the 27 scalars | log2(CPM+1) | CRPC-WCDT, BLCA-RA, PHS, PHA |
+| `XGBoost` | the 27 scalars | log2(CPM+1) | CRPC-WCDT, BLCA-RA, CUP, PHS, PHA |
 | `XGBoost_Full` | 611 features: scalars, 50-bp binned tracks, per-bin base composition, 3-mer frequencies | log2(CPM+1) | same |
 | `kNN_cfDNA` | 24 regional scalars per gene | log2(CPM+1) | same |
 | `EPIC_GEP`, `EPIC_NDR`, `EPIC_PFE` | EPIC-Seq WGS mode: `inferredGEP`, NDR depth (sign reversed), raw PFE; mean over a gene's TSS records | method-specific | same |
-| `APEX` | method-internal (k4/k36) | method-specific | PHS, PHA admixtures and downsampled libraries, CRPC-WCDT and BLCA-RA at original depth |
+| `APEX` | method-internal (k4/k36) | method-specific | same |
 | `TrainingMean` | none: per-gene mean RNA of the TDS training units | log2(CPM+1) | all |
 
 Every score is oriented so that higher means more expressed.
@@ -188,9 +193,11 @@ RNA-matched CUP patients (squares, no TFx filter) to CRPC-WCDT (circles)
 and BLCA-RA (diamonds). Both views wait for the full comparator inputs.
 Under `results_holdout/`, use `CUP/predictions_tumor.tsv` in each of
 `XGBoost_full/`, `XGBoost_scalars/` and `kNN_cfDNA/`,
-`EPIC-Seq/CUP/EPICSeqInferredExpressionValues.txt` and
-`APEX/grouped/CUP/apex_k4k36_expression_matrix.tsv`. Use the CUP cfDNA
-sample IDs. No CUP substitution is made. PanelSize and DepthTFx are unchanged.
+`EPIC-Seq/CUP/EPICSeqInferredExpressionValues.txt` and the eight native
+RNA-matched CUP APEX files described below. Until all eight arrive the
+pipeline reports one missing-input notice and runs the original two-cohort
+`COMPLETE/` and `SUBSET/` independently. Rerun `Benchmarking_Patient`
+when the files arrive; no `--overwrite` is needed.
 
 Only the new `OnOffConfusion_*` panels replace cohort bars with one solid
 bar per model. Their TSVs sum TP, FP, TN, FN and withheld counts after
@@ -215,10 +222,13 @@ are in `COMPLETE_withCUP/activity_cuts.tsv`.
   samples it has ρGVW = 0 and is informative for sample ρ, error, ROC and
   activity calls. `Proteus_OnlySeq` and `TrainingMean` predict one value per
   gene, so they are left out of the per-gene correlation distributions.
-- **APEX at original depth.** Where
-  `results_holdout/APEX/grouped/raw/apex_k4k36_expression_matrix.tsv` is
-  absent, APEX is scored on its 30× native-tumor-fraction libraries instead;
-  the run prints a `STAND-IN INPUT` banner and lists the substitution at its end.
+- **APEX at original depth.** Read one file per patient from
+  `results_holdout/APEX/grouped/raw/<header>_k4k36_apex_expression.tsv`
+  with gene symbols followed by one column named `<header>`. Headers are
+  `DTB-…_original` for CRPC-WCDT, `BC-TAN_…_original` for BLCA-RA and
+  `CUP_<subject_id>` for CUP. Confirmed mappings in `reference/CUPS_patient_TFx.tsv`
+  link CUP subjects to RNA-matched cfDNA libraries. QC files and downsampled
+  predictions are not used.
 
 ## Statistics
 
@@ -234,6 +244,20 @@ pairs actually used; missing observations are never counted as abstentions.
 - **Activity.** A gene is active in tissue at RNA ≥ 2 log2(CPM+1). AUROC
   ranks a method's score against that label; with one class absent it is
   undefined, as is any rate with an empty denominator.
+- **ROC uncertainty.** Gene activity, NE.10 and PAM50 curves report AUROC
+  and its 95% percentile interval in the legend and summary TSV. Resample
+  patients within the cohort (1,000 draws, seed 42 by default), carrying
+  all genes and repeat libraries together, including CRPC-UW visits.
+  Compare methods on paired draws. Ignore single-class draws and report
+  valid counts. The shaded region is the pointwise 2.5th–97.5th percentile
+  of sensitivity interpolated at FPR 0, 0.01, …, 1, not a simultaneous band.
+  AUROC uses the full curve, not this grid. Native benchmark `ROC_*.tsv`
+  files describe the exact plotted model view. CUP pooled activity and IHC
+  discrimination tables include intervals for both AOR and expression.
+  Individual CUP patient values remain descriptive; their equal-patient
+  mean is bootstrapped separately from the pooled gene–patient ROC.
+  PAM50 includes eligible CUP classes; NE.10 requires cohort-specific
+  phenotype labels not available for CUP.
 - **Activity calls and their thresholds.** A method calls a gene active where
   its score reaches the method's threshold. The threshold maximises Youden's
   J against RNA activity, on one of two sources
@@ -283,7 +307,7 @@ pairs actually used; missing observations are never counted as abstentions.
     displayed samples. Where groups or visits are compared, they share one
     reference population (all values in the panel).
 - **Uncertainty enrichment** (`Benchmarking_Patient/CIDriverAnalysis/`).
-  Pool the matched CRPC-WCDT and BLCA-RA patients, weighting each patient
+  Pool the matched CRPC-WCDT, BLCA-RA and CUP patients, weighting each patient
   equally. `uncertainty_gene_ranks.tsv` gives the common background: genes
   with finite RNA, predictive mean, AOR and PI90 width in every patient.
   Take the top 1,000 genes separately by fraction withheld (|AOR| ≤ the
@@ -293,6 +317,8 @@ pairs actually used; missing observations are never counted as abstentions.
   observed prediction error or inferred cell abundance. These rankings and
   Fisher tests are not adjusted for TFx or depth. The separate variance
   decomposition includes TFx and local TSS depth, not whole-library depth.
+  Both driver regressions use separate CRPC-WCDT and CUP indicators
+  relative to BLCA-RA.
 
   Test each list offline against the same MSigDB Hallmark 2026.1 human GMT
   used for GSEA and the [Enrichr Tabula Sapiens snapshot](https://maayanlab.cloud/Enrichr/geneSetLibrary?mode=text&libraryName=Tabula_Sapiens)
@@ -322,7 +348,8 @@ pairs actually used; missing observations are never counted as abstentions.
   shades for deeper sequencing and different markers for each depth.
 - **Gene architecture**: ρGVW and MAE are computed within rank deciles
   on every patient draw. Mouse reads use a zero bin and positive quintiles.
-  Labels give observed minima and maxima (CRPC-WCDT then BLCA-RA if different);
+  Labels give observed minima and maxima (one shared range if identical,
+  otherwise CRPC-WCDT circles, BLCA-RA diamonds, CUP squares, in that order);
   tied values can appear in adjacent bins. The TSV gives unrounded bounds.
 - **Differential expression** (`limma_de.R`): limma-trend on predicted
   log2(CPM+1) with robust empirical Bayes moderation and observation weights
@@ -409,7 +436,7 @@ ACCOUNT=<account> PARTITION=<partition> GRES=<gres> ./scripts/slurm/train_final.
 # 1c. Predictions that the analyses read
 ACCOUNT=<account> PARTITION=<partition> GRES=<gres> \
   ./scripts/slurm/predict_final.sh all                                     # one GPU job per released TDS model -> results_holdout/BioDVN*/<dataset>/
-python -m analysis.knn_baseline --datasets CRPC-WCDT BLCA-RA PHS PHA       # CPU, reads the compiled stores
+python -m analysis.knn_baseline --datasets CRPC-WCDT BLCA-RA CUP PHS PHA   # CPU, reads the compiled stores
 
 # 2. Every group, panel and table
 python analysis/run_full_analysis.py --group all --overwrite --n_workers "$SLURM_CPUS_PER_TASK"

@@ -29,6 +29,7 @@ def audit_inputs() -> List[Path]:
         TDS_SPLIT_PATH, PHA_METRICS_PATH, WGS_DEPTH_PATH, MODEL_CONFIG_PATH, method_path("Proteus", "PHS"),
         *[tds_fold_prediction_path(fold) for fold in TDS_FOLDS],
         *[path for path in XGBOOST_CONFIGS.values() if path.exists()],
+        *(path for method in METHODS for dataset in DATASETS for path in method_paths(method, dataset) if path.is_file()),
     ]
 
 

@@ -23,7 +23,6 @@ from analysis.audit import audit_inputs, run_audit  # noqa: E402
 from analysis.benchmarking import run_benchmarking, run_benchmarking_panft  # noqa: E402
 from analysis.common import (  # noqa: E402
     MISSING_INPUTS,
-    SUBSTITUTED_INPUTS,
     preflight_minimum_tfx_filters,
     print_input_filter_banner,
     results_root,
@@ -192,12 +191,6 @@ def main() -> None:
             print(f"    {path}")
             for description in dict.fromkeys(descriptions):
                 print(f"        needed by: {description}")
-        print(banner)
-    if SUBSTITUTED_INPUTS:
-        banner = "!" * 78
-        print(f"\n{banner}\n  STAND-IN INPUT(S): these outputs were drawn from a stand-in and are not final")
-        for description, missing, stand_in in dict.fromkeys(SUBSTITUTED_INPUTS):
-            print(f"    {description}\n        missing: {missing}\n        used:    {stand_in}")
         print(banner)
 
 

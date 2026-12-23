@@ -345,6 +345,7 @@ def benchmark_inputs(group: str) -> List[Path]:
     if group == "Patient_Estimates_withCUP":
         return list(dict.fromkeys([
             *benchmark_inputs("Patient_Estimates"), *_method_paths(ALL_METHODS, ["CUP"]),
+            PROJECT_ROOT / "reference/CUPS_patient_TFx.tsv",
             *(PROJECT_ROOT / "labels" / f"{cohort}_{label}.tsv"
               for cohort in HELD_OUT_PATIENT_COHORTS for label in ("Log2CPMplus1", "TFX_Subtype")),
         ]))
@@ -356,7 +357,7 @@ def benchmark_inputs(group: str) -> List[Path]:
         "Synthetic_Estimates": _method_paths(COMPARED_METHODS, ["PHS"]),
         "Patient_DepthTFx": _method_paths(ALL_METHODS, ["PHA"]),
         "Patient_PanelSize": [GSEA_HALLMARK_GMT, *_method_paths([REFERENCE], ["PHA"]), *[tds_fold_prediction_path(fold) for fold in TDS_FOLDS]],
-        "Patient_Ablations": _method_paths(ABLATION_METHODS, PATIENT_BENCHMARK_COHORTS),
+        "Patient_Ablations": _method_paths(ABLATION_METHODS, HELD_OUT_PATIENT_COHORTS),
     }[group]
 
 
@@ -683,9 +684,9 @@ def run_depth_tfx(settings: RunSettings) -> List[str]:
 
 
 def run_ablations(settings: RunSettings) -> List[str]:
-    """Input and output-head ablations against the full model in CRPC-WCDT and BLCA-RA, with paired differences to Proteus."""
+    """Input and output-head ablations in the native held-out cohorts, with paired differences to Proteus."""
     out_dir = settings.section_dir("Benchmarking_Patient/Ablations")
-    cohorts, notes = _original_depth_cohorts(PATIENT_BENCHMARK_COHORTS, ABLATION_METHODS, settings)
+    cohorts, notes = _original_depth_cohorts(HELD_OUT_PATIENT_COHORTS, ABLATION_METHODS, settings, minimum_tfx=settings.minimum_tfx)
     estimates = []
     for cohort, cell in cohorts.items():
         context = {"dataset": cohort, "cohort": cohort, "protocol": "original", "target_depth": "original", "target_tfx": "native"}
@@ -697,7 +698,7 @@ def run_ablations(settings: RunSettings) -> List[str]:
         return notes
     table = pd.concat(estimates, ignore_index=True)
     write_table(table, out_dir / "estimates.tsv")
-    shown = list(PATIENT_BENCHMARK_COHORTS)
+    shown = list(HELD_OUT_PATIENT_COHORTS)
     _plot_cohort_estimates(table, out_dir, ABLATION_METHODS, "Ablations", shown)
     _plot_paired_differences(table, "gvw_rho", out_dir / "gvw_rho_paired_difference", "ΔρGVW, Proteus − ablation", ABLATION_METHODS, shown)
     _plot_paired_differences(table, "mae", out_dir / "MAE_paired_difference", "ΔMAE, Proteus − ablation", ABLATION_METHODS, shown)

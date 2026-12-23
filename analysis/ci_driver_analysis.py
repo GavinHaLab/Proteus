@@ -1,7 +1,7 @@
 """CIDriverAnalysis — what drives Proteus confidence relative to actual error.
 
 This sub-analysis of ``Benchmarking_Patient`` pools the matched, held-out
-patient data (CRPC-WCDT + BLCA-RA) and asks two questions:
+patient data (CRPC-WCDT + BLCA-RA + CUP) and asks two questions:
 
 1. Does Proteus abstention/error come from *sample* (technical) effects or
    *gene* (biological) effects? Answered with a crossed random-effects
@@ -44,7 +44,7 @@ import zarr
 from scipy.stats import fisher_exact
 
 from analysis.analysis_utils import benjamini_hochberg, mdn_activity_odds_ratio_wide
-from analysis.cohorts import PATIENT_BENCHMARK_COHORTS
+from analysis.cohorts import HELD_OUT_PATIENT_COHORTS
 from analysis.common import warn_missing_input
 from analysis.differential_expression import GSEA_HALLMARK_GMT
 from analysis.enrichment_utils import load_gmt
@@ -365,7 +365,7 @@ def _assemble_long_table(
     project_root: Path,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Build the pooled per-(gene, sample) table plus gene and sample covariate
-    frames across both patient cohorts.
+    frames across native patient cohorts.
 
     Returns
     -------
@@ -584,13 +584,18 @@ def _fit_crossed_variance_components(
     }
 
 
+def _cohort_indicators(frame: pd.DataFrame) -> pd.DataFrame:
+    """One contrast per non-reference cohort, with BLCA-RA first alphabetically."""
+    return pd.get_dummies(frame["cohort"], drop_first=True, dtype=float)
+
+
 def _build_fixed_design(
     long_df: pd.DataFrame,
 ) -> Tuple[np.ndarray, List[int], List[int]]:
     """Return the standardized fixed design matrix and the technical / boundary
     column index blocks.
 
-    Columns: [intercept, cohort(BLCA-RA=1), tfx, gene_depth,
+    Columns: [intercept, cohort indicators, tfx, gene_depth,
               truth_expression, training_dynamic_range].
     Technical block = cohort, tfx, gene_depth.
     Truth/boundary block = truth_expression, training_dynamic_range.
@@ -604,8 +609,7 @@ def _build_fixed_design(
         out = np.where(finite, (v - mean) / std, 0.0)
         return out
 
-    cohorts = long_df["cohort"].astype("category")
-    cohort_dummy = (cohorts.cat.codes.to_numpy() > 0).astype(np.float64)
+    cohort_dummy = _cohort_indicators(long_df)
 
     intercept = np.ones(len(long_df))
     tfx = _z(long_df["tfx"].to_numpy())
@@ -614,8 +618,8 @@ def _build_fixed_design(
     dyn_range = _z(long_df["training_dynamic_range"].to_numpy())
 
     X = np.column_stack([intercept, cohort_dummy, tfx, depth, truth, dyn_range])
-    technical_cols = [1, 2, 3]
-    boundary_cols = [4, 5]
+    technical_cols = list(range(1, X.shape[1] - 2))
+    boundary_cols = [X.shape[1] - 2, X.shape[1] - 1]
     return X, technical_cols, boundary_cols
 
 
@@ -1309,9 +1313,8 @@ def _fit_interaction_model(
 
     z_by_col = {col: _z(col) for col, _ in continuous}
     interaction = z_by_col["training_dynamic_range"] * z_by_col["validation_dynamic_range"]
-    cohort_dummy = (df["cohort"].astype("category").cat.codes.to_numpy() > 0).astype(np.float64)
-
-    term_labels = [label for _, label in continuous] + ["training × validation", "cohort"]
+    cohort_dummy = _cohort_indicators(df)
+    term_labels = [label for _, label in continuous] + ["training × validation", *cohort_dummy.columns]
     design_cols = [z_by_col[col] for col, _ in continuous] + [interaction, cohort_dummy]
     X = np.column_stack([np.ones(len(df))] + design_cols)
 
@@ -1500,12 +1503,12 @@ def run_ci_driver_analysis(
     gene_cohort_stats = _aggregate_gene_cohort_stats(long_df, gene_cov)
     sample_stats.to_csv(os.path.join(out_dir, "sample_diagnostics.tsv"), sep="\t")
     gene_stats.to_csv(os.path.join(out_dir, "gene_diagnostics.tsv"), sep="\t")
-    if set(bundles) == set(PATIENT_BENCHMARK_COHORTS):
+    if set(bundles) == set(HELD_OUT_PATIENT_COHORTS):
         # A median can remain finite even if one patient's interval is missing.
         incomplete = long_df.loc[~np.isfinite(long_df["ci_width"]), "gene"].unique()
         _uncertainty_enrichment(gene_stats.drop(index=incomplete), len(sample_cov), Path(out_dir))
     else:
-        print("  [skip] Uncertainty enrichment requires both CRPC-WCDT and BLCA-RA.")
+        print("  [skip] Uncertainty enrichment requires CRPC-WCDT, BLCA-RA and CUP.")
     gene_cohort_stats.to_csv(
         os.path.join(out_dir, "gene_cohort_diagnostics.tsv"), sep="\t", index=False,
     )

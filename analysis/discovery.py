@@ -29,8 +29,8 @@ from analysis.pipeline_config import (
     VALIDATION_PATIENT_HOLDOUT_PATHS,
 )
 from analysis.plot_utils import drug_target_boxes, roc_gene_calling, sample_expression_kde, single_heatmap
+from analysis.estimands import RocCurve, bootstrap_roc
 from analysis.common import (
-    compute_score_roc_curve,
     filter_prediction_bundle_to_samples,
     is_pluvicto_discovery_cohort,
     load_filtered_subtypes_for_reference,
@@ -314,7 +314,7 @@ def _run_nepc_detection_roc(out_dir: str, args: argparse.Namespace) -> None:
     }
     print("\n  ── NEPC-detection ROC (NE.10) ──")
     truth_set_titles = {"all": "all subtypes", "pure": "pure ARPC vs NEPC"}
-    curves: Dict[str, Dict[str, Tuple]] = {key: {} for key in pdf_paths}
+    curves: Dict[str, Dict[str, RocCurve]] = {key: {} for key in pdf_paths}
     input_rows: List[Dict[str, Any]] = []
     summary_rows: List[Dict[str, Any]] = []
 
@@ -339,14 +339,15 @@ def _run_nepc_detection_roc(out_dir: str, args: argparse.Namespace) -> None:
             shared = [str(s) for s in ne_score.index if str(s) in truth.index]
             labels = [int(truth[s]) for s in shared]
             scores = [float(ne_score[s]) for s in shared]
-            curve = compute_score_roc_curve(labels, scores)
+            patients = [s.split("_", 1)[0] for s in shared] if cohort == "CRPC-UW" else shared
+            curve = bootstrap_roc(labels, scores, patients, args.bootstrap_draws, args.bootstrap_seed)
             if curve is None:
                 print(f"    [skip] {cohort} ({truth_set}): insufficient labelled samples")
                 continue
             curves[truth_set][cohort] = curve
             summary_rows.append({
-                "cohort": cohort, "truth_set": truth_set, "auc": float(curve[2]),
-                "n_samples": int(curve[3]), "n_nepc": int(np.sum(labels)),
+                "cohort": cohort, "truth_set": truth_set, **curve.summary(),
+                "n_samples": curve.n, "n_nepc": int(np.sum(labels)),
             })
             input_rows.extend(
                 {"cohort": cohort, "truth_set": truth_set, "sample": sample, "nepc_present": int(label), "ne10_ssgsea_ES": float(score)}

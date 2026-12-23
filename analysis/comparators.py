@@ -17,12 +17,14 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from analysis.analysis_utils import clean_epicseq_sample_names, load_holdout_predictions_epicseq, load_truth, read_long_matrices
+from analysis.analysis_utils import (
+    CRPC_WCDT_COMPLETE_SAMPLES, clean_epicseq_sample_names, load_holdout_predictions_epicseq, load_truth, read_long_matrices,
+)
 from analysis.cohorts import (
     HELD_OUT_PATIENT_COHORTS, PATIENT_TRAINING_COHORTS, PDX_TRAINING_COHORTS, PROJECT_ROOT, TDS_CV_DIR, TDS_FOLDS, XGBOOST_TRAINING_ROOT,
     canonical_sample_id, condition_table, load_tds_split, reserved_crpc_ra_patients, training_units,
 )
-from analysis.common import warn_missing_input, warn_substituted_input
+from analysis.common import warn_missing_input
 from analysis.estimands import ACTIVITY_THRESHOLD, youden_cut
 
 __all__ = [
@@ -37,14 +39,9 @@ HOLDOUT_ROOT = PROJECT_ROOT / "results_holdout"
 # admixtures of CRPC-WCDT and BLCA-RA together with the same libraries
 # downsampled in depth at their native tumor fraction (``<parent>_native_<depth>x``).
 DATASETS = ("CRPC-WCDT", "BLCA-RA", "CUP", "PHS", "PHA")
-# APEX writes one matrix per run: its PHA samples are split over two runs, and the original-depth
-# libraries of both patient cohorts share one.
-_APEX_DIRECTORIES = {"PHA": ("admixtures", "natives"), "PHS": ("s3",), "CRPC-WCDT": ("raw",), "BLCA-RA": ("raw",), "CUP": ("CUP",)}
+_APEX_DIRECTORIES = {"PHA": ("admixtures", "natives"), "PHS": ("s3",)}
 _APEX_MATRIX = "apex_k4k36_expression_matrix.tsv"
-# Stand-in while the original-depth APEX run is pending: the same libraries downsampled to 30x at
-# their native tumor fraction, read from the ``natives`` run under their parents' names.
-_APEX_ORIGINAL_DEPTH_STAND_IN = ("natives", "_native_30x")
-_APEX_STAND_IN_PARENT_PREFIX = {"CRPC-WCDT": "DTB-", "BLCA-RA": "BC-TAN_"}
+_APEX_SUFFIX = "_k4k36_apex_expression.tsv"
 PROTEUS_FIELDS = ("prediction_mean", "ci_q5", "ci_q95", "pi_normal")
 # Predictors built from the TDS training labels alone: the per-gene training mean.
 BASELINES = ("TrainingMean",)
@@ -162,21 +159,35 @@ def method_paths(method: str, dataset: str) -> Tuple[Path, ...]:
     spec = METHODS[method]
     if spec.reader == "apex":
         root = HOLDOUT_ROOT / spec.directory / "grouped"
-        paths = tuple(root / directory / _APEX_MATRIX for directory in _APEX_DIRECTORIES.get(dataset, ()))
-        if _apex_stand_in(dataset, paths) is not None:
-            return (_apex_stand_in(dataset, paths),)  # type: ignore[return-value]
-        return paths
+        if dataset in HELD_OUT_PATIENT_COHORTS:
+            return tuple(root / "raw" / f"{header}{_APEX_SUFFIX}" for header in _apex_native_samples(dataset))
+        return tuple(root / directory / _APEX_MATRIX for directory in _APEX_DIRECTORIES.get(dataset, ()))
     if spec.reader == "epic":
         return (HOLDOUT_ROOT / spec.directory / dataset / "EPICSeqInferredExpressionValues.txt",)
     return (HOLDOUT_ROOT / spec.directory / dataset / "predictions_tumor.tsv",)
 
 
-def _apex_stand_in(dataset: str, paths: Tuple[Path, ...]) -> Optional[Path]:
-    """The 30x native-tumor-fraction APEX matrix when the original-depth matrix of a patient cohort is absent, else None."""
-    if _APEX_DIRECTORIES.get(dataset) != ("raw",) or paths[0].exists():
-        return None
-    stand_in = paths[0].parents[1] / _APEX_ORIGINAL_DEPTH_STAND_IN[0] / _APEX_MATRIX
-    return stand_in if stand_in.exists() else None
+@lru_cache(maxsize=None)
+def _apex_native_samples(dataset: str) -> Dict[str, str]:
+    """Map native APEX file headers to benchmark libraries, independently of file availability."""
+    if dataset == "CRPC-WCDT":
+        return {f"{sample}_original": sample for sample in CRPC_WCDT_COMPLETE_SAMPLES}
+    labels = PROJECT_ROOT / "labels"
+    samples = pd.read_csv(labels / f"{dataset}_TFX_Subtype.tsv", sep="\t", usecols=["sample"])["sample"]
+    rna = pd.read_csv(labels / f"{dataset}_Log2CPMplus1.tsv", sep="\t", nrows=0).columns[1:]
+    matched = samples[samples.isin(rna)]
+    if matched.empty or matched.duplicated().any():
+        raise ValueError(f"{dataset}: expected unique RNA-matched native libraries for APEX")
+    if dataset == "CUP":
+        reference = pd.read_csv(
+            PROJECT_ROOT / "reference/CUPS_patient_TFx.tsv", sep="\t", dtype=str,
+            usecols=["cfdna_sample_id", "subject_id", "mapping_status"],
+        ).set_index("cfdna_sample_id", verify_integrity=True)
+        subjects = reference.loc[reference.mapping_status == "confirmed_public_EGA", "subject_id"].reindex(matched)
+        if subjects.isna().any() or subjects.duplicated().any():
+            raise ValueError("CUP: expected one confirmed, unique APEX subject per RNA-matched cfDNA library")
+        return {f"CUP_{subject}": sample for sample, subject in subjects.items()}
+    return {f"BC-TAN_{sample}_original": sample for sample in matched.str.removeprefix("BLCA-RA_")}
 
 
 def method_path(method: str, dataset: str) -> Path:
@@ -190,28 +201,26 @@ def method_path(method: str, dataset: str) -> Path:
 def load_method_matrix(method: str, dataset: str, cache_dir: Optional[Path] = None) -> Optional[pd.DataFrame]:
     """Continuous scores of ``method`` (genes x canonical samples), or None when no input file exists."""
     spec = METHODS[method]
-    paths = [path for path in method_paths(method, dataset) if path.exists()]
+    expected = method_paths(method, dataset)
+    paths = [path for path in expected if path.exists()]
     if not paths:
         return None
-    if spec.reader == "apex":
+    if spec.reader == "apex" and dataset in HELD_OUT_PATIENT_COHORTS:
+        if len(paths) != len(expected):
+            return None
+        columns = []
+        libraries = _apex_native_samples(dataset)
+        for path in paths:
+            header = path.name.removesuffix(_APEX_SUFFIX)
+            frame = pd.read_csv(path, sep="\t", index_col=0)
+            if frame.columns.tolist() != [header] or frame.index.has_duplicates or frame.empty:
+                raise ValueError(f"{path}: expected unique genes and one column named {header}")
+            columns.append(pd.to_numeric(frame.iloc[:, 0]).rename(libraries[header]))
+        matrix = pd.concat(columns, axis=1)
+    elif spec.reader == "apex":
         matrix = pd.concat(
             [pd.read_csv(path, sep="\t", index_col=0).apply(pd.to_numeric, errors="coerce") for path in paths], axis=1,
         )
-        original = tuple(HOLDOUT_ROOT / spec.directory / "grouped" / directory / _APEX_MATRIX for directory in _APEX_DIRECTORIES[dataset])
-        if _apex_stand_in(dataset, original) is not None:
-            suffix = _APEX_ORIGINAL_DEPTH_STAND_IN[1]
-            warn_substituted_input(
-                f"APEX original-depth predictions for {dataset}", original[0], paths[0],
-                f"APEX is scored on the {suffix.strip('_')} libraries in place of the original-depth ones; not for final figures.",
-            )
-            # The stand-in run holds both cohorts and names BLCA-RA libraries BC-TAN_<id>; each cohort
-            # keeps its own libraries under the names its original-depth predictions use.
-            prefix = _APEX_STAND_IN_PARENT_PREFIX[dataset]
-            matrix = matrix.loc[:, [str(sample).endswith(suffix) and str(sample).startswith(prefix) for sample in matrix.columns]]
-            keep_from = 0 if dataset == "CRPC-WCDT" else len(prefix)
-            matrix.columns = pd.Index([str(sample)[keep_from:-len(suffix)] for sample in matrix.columns])
-            if matrix.empty:
-                raise ValueError(f"{paths[0]}: no {prefix}*{suffix} library to stand in for {dataset}.")
     elif spec.reader == "epic":
         matrix = load_holdout_predictions_epicseq(str(paths[0]), EPIC_SCORE_COLUMNS, cache_dir)[str(spec.column)]
         if dataset == "CUP":

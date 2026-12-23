@@ -54,8 +54,6 @@ __all__ = [
     'INACTIVE_CALL_TARGET_NPV',
     'MDN_PARAM_KEYS',
     'MISSING_INPUTS',
-    'SUBSTITUTED_INPUTS',
-    'warn_substituted_input',
     'warn_missing_input',
     'ANALYSIS_VERSION',
     'CALL_GENE_SETS',
@@ -76,7 +74,6 @@ __all__ = [
     'attach_median_point_summary',
     'build_prefix_map',
     'build_tds_truth',
-    'compute_score_roc_curve',
     'concatenate_prediction_bundles_by_columns',
     'crosscohort_priority',
     'crpc_ra_display_subtypes',
@@ -127,6 +124,7 @@ CROSSCOHORT_DRAW_ORDER: Tuple[str, ...] = (
     "SCLC",
     "CRPC-WCDT",
     "BLCA-RA",
+    "CUP",
 )
 CROSSCOHORT_DRAW_PRIORITY: Dict[str, int] = {
     cohort_name: idx for idx, cohort_name in enumerate(CROSSCOHORT_DRAW_ORDER)
@@ -208,29 +206,9 @@ def warn_missing_input(description: str, path: Path) -> None:
     print(f"\n{banner}\n  MISSING INPUT: {description}\n  {path}\n  Outputs that need it are skipped; the run continues.\n{banner}\n", flush=True)
 
 
-SUBSTITUTED_INPUTS: List[Tuple[str, str, str]] = []
-
-
-def warn_substituted_input(description: str, missing: Path, stand_in: Path, note: str) -> None:
-    """Report that an absent input is replaced by a named stand-in; the outputs are drawn from the stand-in.
-
-    Used only where a stand-in was agreed for mock-ups while the real input
-    is being produced. The banner is printed once per missing path and every
-    use is listed in the end-of-run summary, so a figure drawn from a
-    stand-in cannot be mistaken for a final one.
-    """
-    already_reported = any(reported == str(missing) for _, reported, _ in SUBSTITUTED_INPUTS)
-    SUBSTITUTED_INPUTS.append((description, str(missing), str(stand_in)))
-    if already_reported:
-        print(f"  [stand-in input, reported above] {description}: {stand_in}", flush=True)
-        return
-    banner = "!" * 78
-    print(f"\n{banner}\n  STAND-IN INPUT: {description}\n  missing:  {missing}\n  used:     {stand_in}\n  {note}\n{banner}\n", flush=True)
-
-
 # Bumped whenever a bootstrap sub-analysis changes what it computes, so that outputs
 # of an older definition are never mistaken for current ones on resume.
-ANALYSIS_VERSION = "2026-revision-7"
+ANALYSIS_VERSION = "2026-revision-8"
 CALL_GENE_SETS = ("CancerSurfaceome", "DruggableGenome_Tier1")
 
 
@@ -365,6 +343,9 @@ def _primary_analysis_fingerprint(section: str, args: argparse.Namespace) -> str
         from analysis.ci_driver_analysis import ENRICHMENT_LIBRARIES
 
         paths = benchmark_inputs("Patient_Estimates")
+        paths.extend(PROJECT_ROOT / path for path in (
+            "results_holdout/BioDVN/CUP/predictions_tumor.tsv", "labels/CUP_Log2CPMplus1.tsv", "labels/CUP_TFX_Subtype.tsv",
+        ))
         paths.extend(ENRICHMENT_LIBRARIES.values())
         paths.extend(PROJECT_ROOT / "analysis" / name for name in ("ci_driver_analysis.py", "plot_utils.py"))
         root = _section_output_path(section) / "CIDriverAnalysis"
@@ -849,24 +830,6 @@ def require_relative_input_path(rel_path: Optional[str], *, description: str) ->
     return require_existing_path(PROJECT_ROOT / rel_path, description=description)
 
 
-def compute_score_roc_curve(
-    labels: Sequence[int],
-    scores: Sequence[float],
-) -> Optional[Tuple[np.ndarray, np.ndarray, float, int]]:
-    """Compute an ROC curve for binary labels and continuous scores."""
-    from sklearn.metrics import auc, roc_curve
-
-    y_true = np.asarray(labels, dtype=np.int32)
-    y_score = np.asarray(scores, dtype=np.float64)
-    valid = np.isfinite(y_score)
-    if int(valid.sum()) < 3:
-        return None
-    y_true = y_true[valid]
-    y_score = y_score[valid]
-    if np.unique(y_true).size < 2:
-        return None
-    fpr, tpr, _ = roc_curve(y_true, y_score)
-    return fpr, tpr, float(auc(fpr, tpr)), int(len(y_true))
 _PLUVICTO_DISCOVERY_VARIANTS = {"CRPC-Pluvicto"}
 
 

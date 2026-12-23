@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from scipy.stats import fisher_exact, rankdata, spearmanr
-from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
+from sklearn.metrics import average_precision_score
 
 from analysis.analysis_utils import (
     MIN_CORRELATION_N,
@@ -38,6 +38,7 @@ from analysis.common import RunSettings
 from analysis.ihc import ihc_heatmap
 from analysis.plot_utils import (
     binary_status_boxplot,
+    draw_roc,
     interval_forest,
     roc_gene_calling,
     sample_scatter,
@@ -349,7 +350,7 @@ def _fixed_calls(truth: np.ndarray, aor: np.ndarray) -> dict[str, Any]:
 def _discrimination(labels: np.ndarray, scores: np.ndarray) -> dict[str, Any]:
     two_classes = np.unique(labels).size == 2
     return {
-        "auroc": float(roc_auc_score(labels, scores)) if two_classes else np.nan,
+        "auroc": est.auroc(labels, scores)[0],
         "auprc": float(average_precision_score(labels, scores)) if two_classes else np.nan,
         "discrimination_status": (
             "two_classes" if two_classes else "single_class_descriptive" if len(labels) else "no_evaluable_pairs"
@@ -358,13 +359,14 @@ def _discrimination(labels: np.ndarray, scores: np.ndarray) -> dict[str, Any]:
     }
 
 
-def _patient_bootstrap_summary(per_patient: pd.DataFrame) -> pd.DataFrame:
+def _patient_bootstrap_summary(per_patient: pd.DataFrame, settings: RunSettings) -> pd.DataFrame:
     """Percentile intervals for the equal-patient mean, not pooled gene metrics."""
-    rng = np.random.default_rng(_SEED)
     n_patients = len(per_patient)
-    sample_indices = rng.integers(0, n_patients, size=(_BOOTSTRAP_REPLICATES, n_patients))
     rows = []
-    for metric, column in per_patient.reindex(columns=_ACTIVITY_METRICS).items():
+    for metric, column in per_patient.reindex(columns=[*_ACTIVITY_METRICS, "expression_auroc"]).items():
+        # Keep the existing CUP summaries for non-ROC metrics on their original draws.
+        draws, seed = (settings.n_draws, settings.seed) if metric.endswith("auroc") else (_BOOTSTRAP_REPLICATES, _SEED)
+        sample_indices = np.random.default_rng(seed).integers(0, n_patients, size=(draws, n_patients))
         values = column.to_numpy(dtype=float)
         sampled = values[sample_indices]
         counts = np.isfinite(sampled).sum(axis=1)
@@ -377,7 +379,7 @@ def _patient_bootstrap_summary(per_patient: pd.DataFrame) -> pd.DataFrame:
             "ci_lower_95": float(np.percentile(bootstrap_means, 2.5)) if defined.any() else np.nan,
             "ci_upper_95": float(np.percentile(bootstrap_means, 97.5)) if defined.any() else np.nan,
             "n_patients": n_patients, "n_patients_defined": len(eligible),
-            "n_bootstrap_defined": int(defined.sum()),
+            "n_bootstrap_defined": int(defined.sum()), "n_draws_attempted": draws, "seed": seed,
             "status": "defined" if len(eligible) else "undefined_denominator_or_class",
         })
     return pd.DataFrame(rows)
@@ -410,7 +412,7 @@ def _performance_tfx(
 
 def _activity_analysis(
     prediction: pd.DataFrame, aor: pd.DataFrame, truth: pd.DataFrame,
-    patients: pd.DataFrame, out_dir: Path,
+    patients: pd.DataFrame, out_dir: Path, settings: RunSettings,
 ) -> None:
     prediction, truth = _matched_expression(prediction, truth)
     panels = {
@@ -463,13 +465,15 @@ def _activity_analysis(
             **{f"expression_{key}": value for key, value in _discrimination(labels, expression).items()},
         })
         roc_curves = {}
-        for score_name, continuous in (("Proteus AOR", scores), ("Proteus expression", expression)):
-            if np.unique(labels).size == 2:
-                false_positive_rate, true_positive_rate, _ = roc_curve(labels, continuous)
-                roc_curves[score_name] = (
-                    false_positive_rate, true_positive_rate,
-                    float(roc_auc_score(labels, continuous)), len(labels),
-                )
+        units = np.repeat(patients.loc[truth.columns, "cup_id"].to_numpy(), [len(block) for block in pooled_truth])
+        for score_name, continuous, prefix in (("Proteus AOR", scores, ""), ("Proteus expression", expression, "expression_")):
+            curve = est.bootstrap_roc(labels, continuous, units, settings.n_draws, settings.seed)
+            if curve is not None:
+                roc_curves[score_name] = curve
+                pooled_rows[-1].update({
+                    f"{prefix}auroc_ci_low": curve.ci_low, f"{prefix}auroc_ci_high": curve.ci_high,
+                    f"{prefix}n_draws_attempted": curve.n_draws_attempted, f"{prefix}n_draws_valid": curve.n_draws_valid,
+                })
         if roc_curves:
             roc_gene_calling(
                 roc_curves, str(out_dir / f"activity_ROC_{panel}"),
@@ -485,7 +489,7 @@ def _activity_analysis(
                 operating_rows.append({"panel": panel, "rule": rule, **est.call_metrics(labels, active, inactive, evaluable)})
             _roc_with_operating_points(roc_curves, [row for row in operating_rows if row["panel"] == panel], out_dir / f"activity_ROC_operating_points_{panel}", panel)
         per_patient = pd.DataFrame([row for row in patient_rows if row["panel"] == panel])
-        intervals = _patient_bootstrap_summary(per_patient)
+        intervals = _patient_bootstrap_summary(per_patient, settings)
         intervals.insert(0, "panel", panel)
         interval_tables.append(intervals)
     patient_metrics = pd.DataFrame(patient_rows)
@@ -497,7 +501,7 @@ def _activity_analysis(
     _performance_tfx(patient_metrics, patients, out_dir)
 
 
-def _roc_with_operating_points(roc_curves: dict[str, tuple], operating_rows: list[dict[str, Any]], name: Path, panel: str) -> None:
+def _roc_with_operating_points(roc_curves: dict[str, est.RocCurve], operating_rows: list[dict[str, Any]], name: Path, panel: str) -> None:
     """Continuous activity ROC curves with the fixed-rule operating points marked.
 
     The gated point is computed on retained calls only, so it need not lie on
@@ -506,7 +510,7 @@ def _roc_with_operating_points(roc_curves: dict[str, tuple], operating_rows: lis
     fig, ax = plt.subplots(figsize=(6.4, 6.4))
     ax.plot([0, 1], [0, 1], ls="--", color="#BBBBBB", lw=1.2)
     for (score_name, curve), colour in zip(roc_curves.items(), ("#1F78B4", "#8F8F8F")):
-        ax.plot(curve[0], curve[1], color=colour, lw=2.0, label=f"{score_name} (AUC={curve[2]:.3f}, n={curve[3]:,})")
+        draw_roc(ax, curve, score_name, colour, 2.0)
     for row, marker in zip(operating_rows, ("o", "D")):
         if np.isfinite(row["sensitivity"]) and np.isfinite(row["specificity"]):
             ax.scatter(
@@ -635,7 +639,7 @@ def _exact_label_permutation(labels: np.ndarray, scores: np.ndarray) -> tuple[fl
 
 def _marker_analysis(
     prediction: pd.DataFrame, aor: pd.DataFrame, markers: pd.DataFrame,
-    patients: pd.DataFrame, out_dir: Path,
+    patients: pd.DataFrame, out_dir: Path, settings: RunSettings,
 ) -> None:
     observations = markers.copy()
     observations["tfx_primary_fraction"] = observations["cfdna_sample_id"].map(patients[_TFX_COLUMNS[0]])
@@ -681,25 +685,13 @@ def _marker_analysis(
             "marker": marker, "gene": all_rows["gene_symbols"].iloc[0], "estimate": np.nan, "ci_low": np.nan, "ci_high": np.nan,
             "n_positive": n_positive, "n_negative": n_negative, "n_retained_calls": retained,
             "retained_fraction": retained / len(aor_rows) if len(aor_rows) else np.nan,
-            "n_draws_attempted": 0, "n_draws_valid": 0, "seed": _SEED,
+            "n_draws_attempted": 0, "n_draws_valid": 0, "seed": settings.seed,
             "status": "descriptive only: fewer than 3 patients in one IHC class",
         }
         forest_rows.append(forest_row)
         if min(n_positive, n_negative) < 3:
             print(f"    CUP {marker}: AOR/IHC positive n={n_positive}, negative n={n_negative}; listed without inference (require 3 each)")
             continue
-        design = est.cluster_design(aor_rows["cup_id"].to_numpy(), np.full(len(aor_rows), "CUP"))
-
-        def marker_auroc(draw: np.ndarray, labels: np.ndarray = labels, aor_values: np.ndarray = aor_values, design: est.ClusterDesign = design) -> dict[str, float]:
-            columns = est.draw_columns(design, draw)
-            return {"auroc": est.auroc(labels[columns], aor_values[columns])[0]}
-
-        interval = est.paired_cluster_bootstrap(marker_auroc, design, _BOOTSTRAP_REPLICATES, _SEED).iloc[0]
-        forest_row.update(
-            estimate=interval["estimate"], ci_low=interval["ci_low"], ci_high=interval["ci_high"],
-            n_draws_attempted=int(interval["n_draws_attempted"]), n_draws_valid=int(interval["n_draws_valid"]),
-            status="tested: at least 3 patients per IHC class",
-        )
         calls = compute_onoff_confusion(
             labels.astype(float), aor_values, activity_odds_ratio_flat=aor_values,
             abstain_bound=est.aor_bound(), threshold=0.5, prediction_threshold=0.0,
@@ -724,7 +716,19 @@ def _marker_analysis(
                 print(f"    CUP skipping {marker} {prefix}: positive n={positive_count}, negative n={negative_count}; require 3 each")
                 continue
             effect, p_value = _exact_label_permutation(score_labels, scores)
-            base[f"{prefix}_auroc"] = float(roc_auc_score(score_labels, scores))
+            curve = est.bootstrap_roc(score_labels, scores, score_rows["cup_id"].to_numpy(), settings.n_draws, settings.seed)
+            if curve is None:
+                raise ValueError(f"{marker} {prefix}: expected both IHC classes after eligibility checks")
+            base[f"{prefix}_auroc"] = curve.auc
+            base[f"{prefix}_auroc_ci_low"] = curve.ci_low
+            base[f"{prefix}_auroc_ci_high"] = curve.ci_high
+            base[f"{prefix}_n_draws_valid"] = curve.n_draws_valid
+            if prefix == "aor":
+                forest_row.update(
+                    estimate=curve.auc, ci_low=curve.ci_low, ci_high=curve.ci_high,
+                    n_draws_attempted=curve.n_draws_attempted, n_draws_valid=curve.n_draws_valid,
+                    status="tested: at least 3 patients per IHC class",
+                )
             base[f"{prefix}_rank_difference"] = effect
             base[f"{prefix}_permutation_p"] = p_value
             negative, positive = score_rows.loc[~score_labels], score_rows.loc[score_labels]
@@ -842,9 +846,9 @@ def run_cup_analysis(settings: RunSettings) -> None:
     })
     _write_table(expression_summary, out_dir, "unannotated_expression_summary_all_predicted", index=True)
     _expression_analysis(prediction, truth, patients, out_dir)
-    _activity_analysis(prediction, aor, truth, patients, out_dir)
+    _activity_analysis(prediction, aor, truth, patients, out_dir, settings)
     _program_analysis(prediction, truth, patients, programs, out_dir)
-    _marker_analysis(prediction, aor, markers, patients, out_dir)
+    _marker_analysis(prediction, aor, markers, patients, out_dir, settings)
     _marker_correlations(prediction, truth, markers, out_dir)
     print(f"    CUP complete: {out_dir}")
 
