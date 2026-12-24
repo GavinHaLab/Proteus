@@ -88,8 +88,8 @@ The `Audit` group writes these tables and fails if any independence check fails.
   the 744 admixtures), and the analysis tells the two protocols apart by
   sample name. Only APEX stores them in a separate matrix
   (`APEX/grouped/natives/`), which is read together with `admixtures/`.
-  `DepthTFx` scores the admixtures only, where depth and tumor fraction are
-  both set by construction; the downsampled libraries enter `PanelSize`.
+  `DepthTFx` plots score only admixtures. Downsampled libraries enter
+  `PanelSize` and the separate native-depth table in `DepthTFx`.
   Neither analysis includes CUP. At native depth and TFx, the matched
   held-out population is CRPC-WCDT, BLCA-RA and CUP (13 + 8 + 8 patients).
   Ablations, the uncertainty/residual plots, CIDriverAnalysis, gene
@@ -150,17 +150,14 @@ schematics):
 - **Promoter sequence**, 2,000 bp × 4 one-hot, gene-oriented.
 - **Regional scalars**, 12 for the TSS ±1 kb window and the same 12 for the
   gene body: fragment-length mean, s.d., skew, kurtosis, subnucleosomal ratio,
-  entropy and Gini–Simpson; nucleosome compaction score, mean spacing and mean
+  entropy and Gini–Simpson; PN periodicity ratio, mean spacing and mean
   amplitude; mean region depth; relative region depth.
 - **Reference scalars**, 3, from `reference/MANE.GRCh38.v1.3.UniversalReference.tsv`:
   `NumExons` (exon count), `transcript_length` (the genomic span of the MANE
   Select transcript, `chr_end − chr_start`; not a spliced length) and
-  `mRNA_size` (exonic bp as listed; larger than the MANE spliced length, so
-  consistent with exons pooled over annotated transcripts). Neither is coding
-  length, which is not in the repository. The gene-architecture analysis
-  names them genomic span and exonic length, and derives mean exon size
-  (`mRNA_size / NumExons`) and the exonic fraction of the span
-  (`mRNA_size / transcript_length`) from them.
+  `mRNA_size` (the supplied proxy, not the spliced length of the selected
+  transcript). These model inputs are distinct from the descriptive
+  architecture measures below.
 
 Background supervision is PBMC RNA-seq of the HD-L healthy donors.
 
@@ -168,8 +165,9 @@ Background supervision is PBMC RNA-seq of the HD-L healthy donors.
 
 Registered once in `analysis/comparators.py` (`Audit/method_registry.tsv`).
 `pipeline_config.py` lists two views: `COMPLETE` holds every method and
-variant, and `SUBSET` is the shortlist `Proteus`, `XGBoost`, `APEX`,
-`EPIC_GEP`, `TrainingMean`. The order of those lists is the order in which
+variant, with EPIC-GEP, EPIC-PFE and EPIC-NDR immediately before APEX.
+`SUBSET` is the shortlist `Proteus`, `XGBoost`, `EPIC_GEP`, `APEX`,
+`TrainingMean`. The order of those lists is the order in which
 every benchmark draws and tabulates models. Adding a method means one registry
 entry and its name in those views.
 
@@ -199,11 +197,16 @@ pipeline reports one missing-input notice and runs the original two-cohort
 `COMPLETE/` and `SUBSET/` independently. Rerun `Benchmarking_Patient`
 when the files arrive; no `--overwrite` is needed.
 
-Only the new `OnOffConfusion_*` panels replace cohort bars with one solid
-bar per model. Their TSVs sum TP, FP, TN, FN and withheld counts after
-cohort-specific classification and recompute rates from those counts.
-Different thresholds leave the pooled threshold blank; the individual cuts
-are in `COMPLETE_withCUP/activity_cuts.tsv`.
+In both `_withCUP` directories, `OnOffConfusion_*_by_cohort` retains the
+pooled bars. `OnOffConfusion_*_separate_cohorts` shows CRPC-WCDT solid,
+BLCA-RA forward hatched and CUP back hatched. Each PDF has a matching TSV.
+All right-panel bars show 95% percentile CIs for PPV, NPV, specificity
+and sensitivity (1,000 patient draws by default). Resample patients within
+each cohort with the same draws across methods, keeping activity cuts and
+withholding fixed. Recompute rates from summed counts on each draw, not
+averages of cohort rates. TSVs report interval bounds and valid draw counts;
+draws with an empty denominator are undefined. Different thresholds leave
+the pooled threshold blank; individual cuts are in `COMPLETE_withCUP/activity_cuts.tsv`.
 
 - **XGBoost** is retrained on the TDS split with Proteus's row emphasis and
   tuned on Proteus's objective; see [XGBoost/README.md](XGBoost/README.md). Its
@@ -220,7 +223,9 @@ are in `COMPLETE_withCUP/activity_cuts.tsv`.
   independent TDS training units that carry their own tumor RNA (CRPC-RA,
   SCLC, PC-PDX, SCLC-PDX; `cohorts.training_units`). Being constant across
   samples it has ρGVW = 0 and is informative for sample ρ, error, ROC and
-  activity calls. `Proteus_OnlySeq` and `TrainingMean` predict one value per
+  activity calls. Both `SUBSET` and `SUBSET_withCUP` include `TrainingMean`
+  in ROC plots and AUROC tables, but not in thresholded confusion panels.
+  `Proteus_OnlySeq` and `TrainingMean` predict one value per
   gene, so they are left out of the per-gene correlation distributions.
 - **APEX at original depth.** Read one file per patient from
   `results_holdout/APEX/grouped/raw/<header>_k4k36_apex_expression.tsv`
@@ -244,6 +249,9 @@ pairs actually used; missing observations are never counted as abstentions.
 - **Activity.** A gene is active in tissue at RNA ≥ 2 log2(CPM+1). AUROC
   ranks a method's score against that label; with one class absent it is
   undefined, as is any rate with an empty denominator.
+- **PIT** (`Uncertainty/pit_histogram.pdf`): pooled TDS out-of-fold
+  gene observations from patients and PDX lines, excluding PHT. The KS
+  distance is descriptive; observations within patients are dependent.
 - **ROC uncertainty.** Gene activity, NE.10 and PAM50 curves report AUROC
   and its 95% percentile interval in the legend and summary TSV. Resample
   patients within the cohort (1,000 draws, seed 42 by default), carrying
@@ -306,6 +314,17 @@ pairs actually used; missing observations are never counted as abstentions.
     measured and predicted scores are standardised separately across the
     displayed samples. Where groups or visits are compared, they share one
     reference population (all values in the panel).
+- **Patient validation** (`Validation_Patient/CrossCohort/`).
+  `gene_metrics_heldout.tsv` uses only frozen CRPC-WCDT, BLCA-RA and CUP
+  predictions, pooled and per cohort on the gene union (symbol and stable
+  Ensembl gene ID). Ungated errors and RNA mean/sample SD use finite
+  prediction–RNA pairs. Correlations require five pairs and variable RNA;
+  constant predictions receive zero when evaluable. Coverage needs RNA
+  and both endpoints; width needs both endpoints; withholding needs a
+  finite mean and AOR. Each denominator is reported separately.
+  `signature_correlations_by_cohort.tsv` reports paired Pearson and
+  Spearman correlations within each of the five CrossCohort cohorts for
+  ARG.10, NE.10, CCP.31 and the four retained PAM50 centroid scores.
 - **Uncertainty enrichment** (`Benchmarking_Patient/CIDriverAnalysis/`).
   Pool the matched CRPC-WCDT, BLCA-RA and CUP patients, weighting each patient
   equally. `uncertainty_gene_ranks.tsv` gives the common background: genes
@@ -346,11 +365,35 @@ pairs actually used; missing observations are never counted as abstentions.
   are GVW-ρ, mean sample ρ, MAE and RMSE (errors only for RNA-scale models).
   The `*_by_depth_and_TFx` panels show pooled patients only, with darker
   shades for deeper sequencing and different markers for each depth.
+  `native_depth_metrics.tsv` uses only Proteus and patients with predictions
+  at original depth and native-TFx 30×, 10× and 5×. Resample the same patients
+  at every depth within cohort. Recompute GVW-ρ per draw; average sample ρ,
+  MAE, PI90 coverage, within-sample median PI90 width and abstention equally
+  over patients. `delta_` rows subtract original depth on each draw.
+  `target_genes.tsv` reports distinct patients and gene–library counts for
+  each dilution, PI90 coverage and abstention. Retained calls use the fixed
+  development cut on predictive means; |AOR| ≤ the configured bound abstains.
+  Missing means or AORs are not abstentions.
 - **Gene architecture**: ρGVW and MAE are computed within rank deciles
-  on every patient draw. Mouse reads use a zero bin and positive quintiles.
+  on every patient draw. `reference/MANE.GRCh38.v1.3.Select.exons.tsv.gz`
+  contains the MANE Select exon rows from the [NCBI v1.3 RefSeq GTF](https://ftp.ncbi.nlm.nih.gov/refseq/MANE/MANE_human/release_1.3/MANE.GRCh38.v1.3.refseq_genomic.gtf.gz)
+  matched by versioned `RefSeq_nuc`. Count nonoverlapping exons and sum
+  their inclusive lengths (including UTRs); divide by exon count for mean
+  exon size and by inclusive transcript span for exonic fraction.
+  Mouse reads use a zero bin and positive quintiles.
   Labels give observed minima and maxima (one shared range if identical,
   otherwise CRPC-WCDT circles, BLCA-RA diamonds, CUP squares, in that order);
   tied values can appear in adjacent bins. The TSV gives unrounded bounds.
+  `cross_mapping_sensitivity.tsv` reports both metrics and gene counts for
+  all mapping-annotated genes, excluding positive Q5, and observed zeros
+  only. Paired `delta_` estimates subtract all annotated genes within cohort.
+  Missing mapping data never count as zero.
+- **Specimen effects** (`Validation_Patient/SpecimenEffects/`).
+  `specimen_sample_metrics.tsv` supplies the component boxes and BLCA-RA
+  interval scatters. TFx and WGS depth join by cohort and exact library ID.
+  `CRPC-RA_adjusted_component.tsv` reports plasma minus serum by OLS for
+  each of the five performance outcomes, adjusting for TFx and WGS depth,
+  with HC3 standard errors, t-based 95% CIs and BH across the five tests.
 - **Differential expression** (`limma_de.R`): limma-trend on predicted
   log2(CPM+1) with robust empirical Bayes moderation and observation weights
   (1 / PI90 width)², scaled to mean 1. The tested effect is a coefficient of

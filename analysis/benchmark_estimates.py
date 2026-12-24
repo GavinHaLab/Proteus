@@ -31,6 +31,7 @@ from analysis.comparators import (
     activity_population, development_fold_paths, tds_fold_prediction_path, training_expression_baseline,
 )
 from analysis.pipeline_config import BENCHMARK_COMPLETE_MODELS, benchmark_model_views
+from analysis.specimen_effects import sample_metrics
 
 __all__ = [
     "REFERENCE", "TARGET_GENES", "score_cell", "add_baselines",
@@ -344,7 +345,7 @@ def benchmark_inputs(group: str) -> List[Path]:
     """Prediction files a benchmark group reads, present or pending."""
     if group == "Patient_Estimates_withCUP":
         return list(dict.fromkeys([
-            *benchmark_inputs("Patient_Estimates"), *_method_paths(ALL_METHODS, ["CUP"]),
+            *benchmark_inputs("Patient_Estimates"), *_method_paths(ALL_METHODS, ["CUP"]), PROJECT_ROOT / "analysis/plot_utils.py",
             PROJECT_ROOT / "reference/CUPS_patient_TFx.tsv",
             *(PROJECT_ROOT / "labels" / f"{cohort}_{label}.tsv"
               for cohort in HELD_OUT_PATIENT_COHORTS for label in ("Log2CPMplus1", "TFX_Subtype")),
@@ -355,7 +356,8 @@ def benchmark_inputs(group: str) -> List[Path]:
             *(path for method in DEVELOPMENT_PREDICTIONS for path in development_fold_paths(method)),
         ],
         "Synthetic_Estimates": _method_paths(COMPARED_METHODS, ["PHS"]),
-        "Patient_DepthTFx": _method_paths(ALL_METHODS, ["PHA"]),
+        "Patient_DepthTFx": [*_method_paths(ALL_METHODS, ["PHA"]), *_method_paths([REFERENCE], PATIENT_BENCHMARK_COHORTS),
+                             *(path for method in DEVELOPMENT_PREDICTIONS for path in development_fold_paths(method))],
         "Patient_PanelSize": [GSEA_HALLMARK_GMT, *_method_paths([REFERENCE], ["PHA"]), *[tds_fold_prediction_path(fold) for fold in TDS_FOLDS]],
         "Patient_Ablations": _method_paths(ABLATION_METHODS, HELD_OUT_PATIENT_COHORTS),
     }[group]
@@ -518,16 +520,29 @@ def _target_gene_rows(cell: Benchmark, settings: RunSettings, context: Mapping[s
 
     summary = split_statistic(est.paired_cluster_bootstrap(statistic, design, settings.n_draws, settings.seed)).rename(columns={"method": "gene"})
     finite = np.isfinite(truth) & np.isfinite(prediction)
-    with np.errstate(invalid="ignore"):
+    with np.errstate(invalid="ignore", divide="ignore"):
         mae = np.where(finite, np.abs(prediction - truth), 0.0).sum(axis=1) / finite.sum(axis=1)
         active = (truth >= est.ACTIVITY_THRESHOLD) & finite
     details = pd.DataFrame({"gene": genes, "mae": mae, "n_samples": finite.sum(axis=1), "n_truth_active": active.sum(axis=1), "n_truth_inactive": (finite & ~active).sum(axis=1)})
+    details["n_patients"] = [cell.samples.loc[mask, "unit"].nunique() for mask in finite]
+    coverage = est.interval_coverage(np.where(finite, truth, np.nan).T, cell.proteus["ci_q5"][rows].T, cell.proteus["ci_q95"][rows].T)
+    details["n_pi90"] = coverage["n_pairs"]
+    details["pi90_coverage"] = coverage["coverage"]
     if "pi_normal" in cell.proteus:
-        call_active, call_inactive = est.aor_calls(_mdn_activity_odds_ratio(None, None, cell.proteus["pi_normal"][rows]))
-        details["n_called_active"] = (call_active & finite).sum(axis=1)
-        details["n_called_inactive"] = (call_inactive & finite).sum(axis=1)
-        details["n_abstained"] = details["n_samples"] - details["n_called_active"] - details["n_called_inactive"]
-        details["n_calls_correct"] = ((call_active & active) | (call_inactive & finite & ~active)).sum(axis=1)
+        cut = activity_cut(REFERENCE, active[finite], prediction[finite], str(context["cohort"]), "targets", settings.cache_dir)
+        if cut is None:
+            raise ValueError("Proteus target calls require the TDS development threshold")
+        details["threshold"] = float(cut["threshold"])
+        aor = _mdn_activity_odds_ratio(None, None, cell.proteus["pi_normal"][rows])
+        evaluable = finite & np.isfinite(aor)
+        retained = evaluable & (np.abs(aor) > est.aor_bound())
+        call_active, call_inactive = est.threshold_calls(prediction, float(cut["threshold"]))
+        details["n_called_active"] = (call_active & retained).sum(axis=1)
+        details["n_called_inactive"] = (call_inactive & retained).sum(axis=1)
+        details["n_evaluable"] = evaluable.sum(axis=1)
+        details["n_abstained"] = (evaluable & ~retained).sum(axis=1)
+        details["abstention_rate"] = details.n_abstained / details.n_evaluable.replace(0, np.nan)
+        details["n_calls_correct"] = (retained & (call_active == active)).sum(axis=1)
     table = summary.drop(columns=["comparator", "gene_set"]).merge(details, on="gene", how="left")
     for name, value in reversed(list(context.items())):
         table.insert(0, name, value)
@@ -558,10 +573,53 @@ def _plot_grid(table: pd.DataFrame, name: Path, ylabel: str, reference: Optional
     )
 
 
+def _native_depth_metrics(original: Benchmark, pha: Benchmark, settings: RunSettings) -> pd.DataFrame:
+    """Use one patient order for all four depths so a draw always selects the same people."""
+    native = pha.samples["protocol"].eq("native_downsampled") & pha.samples["cohort"].eq(original.dataset)
+    cells = {"original": original}
+    for depth in (30, 10, 5):
+        cells[f"{depth}x"] = pha.subset((native & pha.samples.target_depth.eq(depth)).to_numpy())
+    positions = {}
+    for label, cell in cells.items():
+        available = np.isfinite(cell.scores[REFERENCE]).any(axis=0)
+        positions[label] = pd.Series(np.flatnonzero(available), index=cell.samples.loc[available, "unit"])
+        if not positions[label].index.is_unique:
+            raise ValueError(f"{original.dataset} {label}: repeated native library for one patient")
+    patients = sorted(set.intersection(*(set(pos.index) for pos in positions.values())))
+    if not patients:
+        raise ValueError(f"{original.dataset}: no patients matched across original and native depths")
+    design = est.cluster_design(patients, [original.dataset] * len(patients))
+    matrices, metrics = {}, {}
+    for label, cell in cells.items():
+        cols = positions[label].loc[patients].to_numpy()
+        truth, pred = cell.truth[:, cols], cell.scores[REFERENCE][:, cols]
+        matrices[label] = (truth, pred)
+        fields = {key: cell.proteus[key][:, cols] for key in ("pi_normal", "ci_q5", "ci_q95")}
+        metrics[label] = sample_metrics(truth, {**fields, "prediction_mean": pred})
+
+    def statistic(draw: np.ndarray) -> Dict[str, float]:
+        columns = est.draw_columns(design, draw)
+        result = {}
+        for label, (truth, pred) in matrices.items():
+            values = {key: float(_finite_mean(series.to_numpy()[columns], axis=0)) for key, series in metrics[label].items()}
+            values["gvw_rho"] = est.gvw_spearman(truth[:, columns], pred[:, columns])
+            for metric, value in values.items():
+                result[f"{label}|{metric}"] = value
+                if label != "original":
+                    result[f"{label}|delta_{metric}"] = value - result[f"original|{metric}"]
+        return result
+
+    table = est.paired_cluster_bootstrap(statistic, design, settings.n_draws, settings.seed, settings.n_workers)
+    table[["depth", "metric"]] = table.pop("statistic").str.split("|", expand=True)
+    table.insert(0, "cohort", original.dataset)
+    table["n_patients"] = len(patients)
+    return table
+
+
 def run_depth_tfx(settings: RunSettings) -> List[str]:
     """Agreement, error, interval coverage and abstention across the patient-healthy admixtures.
 
-    Only admixtures enter: their depth and tumor fraction are set by
+    Only admixtures enter the plots: their depth and tumor fraction are set by
     construction, where a library at its native tumor fraction or original
     depth has neither fixed. Each cohort and the pooled patients are scored
     with every available method, so both views use the same observations. A
@@ -571,6 +629,13 @@ def run_depth_tfx(settings: RunSettings) -> List[str]:
     out_dir = settings.section_dir("Benchmarking_Patient/DepthTFx")
     loaded = load_benchmark("PHA", ALL_METHODS, settings.cache_dir, with_proteus_fields=True)
     notes = [f"PHA: {method} {reason}" for method, reason in loaded.unavailable.items()]
+    originals, original_notes = _original_depth_cohorts(
+        PATIENT_BENCHMARK_COHORTS, [REFERENCE], settings, with_proteus_fields=True, minimum_tfx=settings.minimum_tfx,
+    )
+    notes.extend(original_notes)
+    native = [_native_depth_metrics(original, loaded, settings) for original in originals.values()]
+    if native:
+        write_table(pd.concat(native, ignore_index=True), out_dir / "native_depth_metrics.tsv")
     admixed = loaded.samples["protocol"].eq("PHA").to_numpy()
     for method, matrix in loaded.scores.items():
         if not np.isfinite(matrix[:, admixed]).any():

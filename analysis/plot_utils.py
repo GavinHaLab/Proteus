@@ -1270,7 +1270,7 @@ def plot_pit_histogram(
             f"n = {len(pit):,}",
             f"mean = {float(np.mean(pit)):.3f}",
             f"var = {float(np.var(pit)):.3f}",
-            f"KS = {float(ks_result.statistic):.3f}  ({format_pval(float(ks_result.pvalue))})",
+            f"KS D = {float(ks_result.statistic):.3f}",
         ]),
         transform=ax.transAxes,
         ha="right",
@@ -3350,12 +3350,11 @@ def benchmark_patient_onoff_confusion_plot(
     model_order: Sequence[str],
     cohort_order: Sequence[str] = ("CRPC-WCDT", "BLCA-RA"),
 ) -> None:
-    """Benchmarking_Patient ON/OFF confusion plot, one bar per cohort in every row.
+    """Benchmarking_Patient ON/OFF confusion plot, pooled or one bar per cohort.
 
     Layout:
-      - Left: one Truth row + model rows, each with a bar per cohort (the
-        first solid, the second hatched); a single cohort gives one plain bar.
-      - Right: grouped bars for PPV, NPV, specificity and sensitivity.
+      - Left: one Truth row + model rows, solid then opposing diagonal hatches.
+      - Right: PPV, NPV, specificity and sensitivity with patient-bootstrap intervals.
 
     The input table must contain columns:
       model, cohort, n_total, n_on, n_off, n_indet,
@@ -3376,9 +3375,13 @@ def benchmark_patient_onoff_confusion_plot(
         "sensitivity",
         "specificity",
         "coverage",
+        "n_draws_attempted",
+        *(f"{metric}_ci_{bound}" for metric in ("ppv", "npv", "specificity", "sensitivity") for bound in ("low", "high")),
     }
-    if confusion_table.empty or not required.issubset(confusion_table.columns):
+    if confusion_table.empty:
         return
+    if not required.issubset(confusion_table.columns):
+        raise ValueError(f"Missing confusion plot columns: {sorted(required.difference(confusion_table.columns))}")
 
     table = confusion_table.copy()
     table["cohort"] = table["cohort"].astype(str)
@@ -3392,11 +3395,12 @@ def benchmark_patient_onoff_confusion_plot(
         if model_name == "XGBoost":
             return "XGBoost (Triton)"
         if model_name.startswith("EPIC_"):
-            return "EPIC-Seq"
+            return model_name.replace("_", "-") if multiple_epic else "EPIC-Seq"
         return model_name.replace("_", " ")
 
     present_models = set(table["model"].tolist())
     ordered_models = [model_name for model_name in model_order if model_name in present_models]
+    multiple_epic = sum(model.startswith("EPIC_") for model in ordered_models) > 1
 
     row_keys = ["RNA-Seq (Ground Truth)", *ordered_models]
     row_labels = ["RNA-Seq (Ground Truth)", *[_display_model_label(model_name) for model_name in ordered_models]]
@@ -3404,9 +3408,10 @@ def benchmark_patient_onoff_confusion_plot(
 
     cohort_order = [str(cohort_name) for cohort_name in cohort_order]
     paired_cohorts = len(cohort_order) > 1
-    cohort_offsets = dict(zip(cohort_order, np.linspace(-0.16, 0.16, len(cohort_order)) if paired_cohorts else [0.0]))
-    cohort_hatches = {cohort_name: "" if index == 0 else "///" for index, cohort_name in enumerate(cohort_order)}
-    call_bar_height = 0.28 if paired_cohorts else 0.56
+    step = 0.29 if len(cohort_order) == 3 else 0.32
+    cohort_offsets = dict(zip(cohort_order, step * (np.arange(len(cohort_order)) - (len(cohort_order) - 1) / 2)))
+    cohort_hatches = dict(zip(cohort_order, ("", "///", "\\" * 3)))
+    call_bar_height = step - 0.04 if paired_cohorts else 0.56
 
     metric_specs = [
         ("PPV", "ppv", "#008080"),
@@ -3424,7 +3429,7 @@ def benchmark_patient_onoff_confusion_plot(
     fig, (ax_left, ax_right) = plt.subplots(
         1,
         2,
-        figsize=(17.0, fig_height),
+        figsize=(22.0 if len(cohort_order) == 3 and len(ordered_models) > 10 else 17.0, fig_height),
         gridspec_kw={"width_ratios": [1.0, 2.0]},
     )
 
@@ -3532,6 +3537,7 @@ def benchmark_patient_onoff_confusion_plot(
     bars_per_metric = max(1, n_models * n_cohorts)
     group_width = 0.86
     bar_width = group_width / bars_per_metric
+    intervals = []
 
     for metric_index, (metric_label, metric_key, _) in enumerate(metric_specs):
         x_center = float(metric_index)
@@ -3548,6 +3554,9 @@ def benchmark_patient_onoff_confusion_plot(
                 slot_index += 1
                 if not np.isfinite(metric_value):
                     continue
+                low, high = metric_row.iloc[0][[f"{metric_key}_ci_low", f"{metric_key}_ci_high"]]
+                if np.isfinite(low) and np.isfinite(high):
+                    intervals.append((x_position, low, high))
                 model_color = cmap.get(model_name, "#777777")
                 cohort_hatch = cohort_hatches[cohort_name]
                 ax_right.bar(
@@ -3562,6 +3571,15 @@ def benchmark_patient_onoff_confusion_plot(
                     zorder=3,
                 )
 
+    if intervals:
+        x, low, high = np.asarray(intervals).T
+        # Caps scale with the bar slots, not the page size, even in the three-cohort COMPLETE view.
+        ends = np.r_[low, high]
+        centers = np.tile(x, 2)
+        for color, width in (("white", 1.8), ("#191919", 0.85)):
+            ax_right.vlines(x, low, high, colors=color, linewidth=width, zorder=4)
+            ax_right.hlines(ends, centers - bar_width * 0.3, centers + bar_width * 0.3, colors=color, linewidth=width, zorder=4)
+
     ax_left.set_xlim(0.0, 1.0)
     _set_explicit_ticks(ax_left, x_ticks=np.linspace(0.0, 1.0, 5))
     ax_left.set_xlabel("Fraction of gene-sample pairs", fontsize=10)
@@ -3574,20 +3592,21 @@ def benchmark_patient_onoff_confusion_plot(
     ax_left.set_box_aspect(1.0)
 
     ax_right.set_xlim(-0.6, len(metric_specs) - 0.4)
-    ax_right.set_ylim(0.0, 1.0)
+    ax_right.set_ylim(0.0, 1.02)
     ax_right.set_xticks(np.arange(len(metric_specs), dtype=float))
     ax_right.set_xticklabels([label for label, _, _ in metric_specs], fontsize=9)
     _set_explicit_ticks(ax_right, y_ticks=np.linspace(0.0, 1.0, 5))
     ax_right.set_xlabel("Metric", fontsize=10)
     ax_right.set_ylabel("Metric value", fontsize=10)
-    ax_right.set_title("Per-metric model/cohort bars" if paired_cohorts else "Per-metric model bars", fontsize=11, fontweight="bold")
+    draws = int(table["n_draws_attempted"].iloc[0])
+    ax_right.set_title(f"95% CIs ({draws:,} patient bootstrap draws)", fontsize=11, fontweight="bold")
     ax_right.grid(True, axis="y", alpha=0.18)
     ax_right.set_box_aspect(0.5)
 
     cohort_handles = [
         mpl.patches.Patch(
             facecolor="#666666", edgecolor="white", hatch=cohort_hatches[cohort_name],
-            label=f"{cohort_name} ({'hatched' if cohort_hatches[cohort_name] else 'solid'})",
+            label=cohort_name,
         )
         for cohort_name in cohort_order
     ] if paired_cohorts else []

@@ -661,5 +661,5 @@ def write_oof_validation_diagnostics(
                 },
                 out_dir,
                 overwrite=overwrite,
-                title="MDN PIT — OOF",
+                title="MDN PIT — TDS out-of-fold patients and PDX lines (excluding PHT)",
             )

@@ -43,10 +43,10 @@ BENCHMARK_COMPLETE_MODELS: List[str] = [
     "Proteus_Point",
     "XGBoost_Full",
     "XGBoost",
-    "APEX",
     "EPIC_GEP",
     "EPIC_PFE",
     "EPIC_NDR",
+    "APEX",
     "kNN_cfDNA",
     "TrainingMean",
 ]
@@ -55,8 +55,8 @@ BENCHMARK_COMPLETE_MODELS: List[str] = [
 BENCHMARK_SUBSET_MODELS: List[str] = [
     "Proteus",
     "XGBoost",
-    "APEX",
     "EPIC_GEP",
+    "APEX",
     "TrainingMean",
 ]
 

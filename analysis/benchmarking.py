@@ -510,11 +510,7 @@ def _run_roc_gene_calling(
 
 
 def _call_view_models(view_name: str, view_models: Sequence[str], available: Mapping[str, Any]) -> List[str]:
-    """Models of a view that enter its activity-call panels (ROC and on/off confusion).
-
-    The shortlist leaves the training mean to the comparator panels: a
-    constant per-gene value says nothing about calling a gene in a sample.
-    """
+    """SUBSET excludes TrainingMean from thresholded confusion, not continuous ROC scores."""
     return [model for model in view_models if model in available and not (view_name == "SUBSET" and model in BASELINES)]
 
 
@@ -541,18 +537,26 @@ def _confusion_rows(
     rows: List[Dict[str, Any]] = []
     mdn_keys = ("p0_wide", "pi_gamma_wide", "pi_normal_wide")
 
-    def append(row_model: str, confusion: Dict[str, Any], cut: Mapping[str, object]) -> None:
-        if confusion.get("n_total", 0) <= 0:
+    def append(row_model: str, prediction: np.ndarray, cut: Mapping[str, object], aor: Optional[np.ndarray] = None) -> None:
+        # Keep each patient's calls together, including patients with no retained calls.
+        per_patient = {
+            sample: compute_onoff_confusion(
+                truth[mask], prediction[mask], threshold=ONOFF_THRESHOLD, prediction_threshold=float(cut["threshold"]),
+                activity_odds_ratio_flat=aor[mask] if aor is not None else None,
+                abstain_bound=aor_bound() if aor is not None else None,
+            )
+            for sample, mask in patient_masks.items()
+        }
+        counts = {key: sum(patient.get(key, 0) for patient in per_patient.values())
+                  for key in ("n_total", "n_truth_on", "n_truth_off", "n_on", "n_off", "n_indet", "tp", "fp", "tn", "fn")}
+        if not counts["n_total"]:
             return
-        fpr = float(confusion.get("fpr", float("nan")))
+        rates = onoff_rates(counts["tp"], counts["fp"], counts["tn"], counts["fn"], counts["n_total"])
         rows.append({
             "model": row_model, "cohort": cohort, "gene_set": gene_set, "uncertainty_rule": f"abstain_abs_aor_le_{aor_bound():g}",
             "threshold": cut["threshold"], "calibration_source": cut["calibration_source"], "evaluation_labels_used": cut["evaluation_labels_used"],
-            **{name: int(confusion.get(name, 0)) for name in ("n_total", "n_truth_on", "n_truth_off", "n_on", "n_off", "n_indet")},
-            **{name: float(confusion.get(name, float("nan"))) for name in ("accuracy", "ppv", "npv", "sensitivity")},
-            "fpr": fpr, "specificity": 1.0 - fpr if np.isfinite(fpr) else float("nan"),
-            "coverage": float(confusion.get("coverage", float("nan"))),
-            **{name: int(confusion[name]) for name in ("tp", "fp", "tn", "fn")},
+            **counts, **{key: rates[key] for key in ("accuracy", "ppv", "npv", "sensitivity", "fpr", "coverage")},
+            "specificity": 1.0 - rates["fpr"], "_patients": per_patient,
         })
 
     samples = truth_wide.columns
@@ -563,21 +567,20 @@ def _confusion_rows(
         for name in model_order if name in model_preds
     }, view)
     truth = observed[shared]
+    sample_indices = np.nonzero(shared)[1]
+    patient_masks = {samples[i]: sample_indices == i for i in np.unique(sample_indices)}
     for model_name, values in scores.items():
         prediction = values[shared]
         cut = activity_cut(model_name, truth >= ONOFF_THRESHOLD, prediction, cohort, gene_set)
         if cut is None:
             continue
-        append(model_name, compute_onoff_confusion(truth, prediction, threshold=ONOFF_THRESHOLD, prediction_threshold=float(cut["threshold"])), cut)
+        append(model_name, prediction, cut)
         mdn_tables = proteus_mdn.get(model_name, {})
         if all(mdn_tables.get(key) is not None for key in mdn_keys):
             activity_odds_ratio = mdn_activity_odds_ratio_wide(
                 *[mdn_tables[key].reindex(index=model_genes, columns=samples) for key in mdn_keys],
             ).to_numpy(dtype=np.float64)[shared]
-            append(f"{model_name} (uncertainty-informed)", compute_onoff_confusion(
-                truth, prediction, activity_odds_ratio_flat=activity_odds_ratio, abstain_bound=aor_bound(),
-                threshold=ONOFF_THRESHOLD, prediction_threshold=float(cut["threshold"]),
-            ), cut)
+            append(f"{model_name} (uncertainty-informed)", prediction, cut, activity_odds_ratio)
     return rows
 
 
@@ -597,6 +600,39 @@ def _pooled_confusion(table: pd.DataFrame) -> pd.DataFrame:
         row.update(rates, specificity=1.0 - rates["fpr"])
         pooled.append(row)
     return pd.DataFrame(pooled, columns=table.columns)
+
+
+def _confusion_intervals(table: pd.DataFrame, settings: RunSettings, *, pooled: bool) -> pd.DataFrame:
+    """Resample patient counts within cohorts, then recompute each ratio on the draw."""
+    points = table.drop(columns="_patients")
+    if pooled:
+        points = _pooled_confusion(points)
+    intervals = []
+    for row in points.itertuples():
+        source = table.loc[table.model.eq(row.model)]
+        if not pooled:
+            source = source.loc[source.cohort.eq(row.cohort)]
+        patients = {
+            f"{cohort}::{sample}": (cohort, counts)
+            for cohort, group in zip(source.cohort, source["_patients"])
+            for sample, counts in group.items()
+        }
+        design = est.cluster_design(list(patients), [item[0] for item in patients.values()])
+        tp, fp, tn, fn = (
+            np.array([patients[unit][1].get(key, 0) for unit in design.clusters])
+            for key in ("tp", "fp", "tn", "fn")
+        )
+        summary = est.bootstrap_unit_ratios(
+            {"ppv": tp, "npv": tn, "specificity": tn, "sensitivity": tp},
+            {"ppv": tp + fp, "npv": tn + fn, "specificity": tn + fp, "sensitivity": tp + fn},
+            design, settings.n_draws, settings.seed,
+        )
+        intervals.append({
+            "n_units": len(patients), "n_draws_attempted": settings.n_draws, "seed": settings.seed,
+            **{f"{metric.statistic}_{field}": getattr(metric, field)
+               for metric in summary.itertuples() for field in ("ci_low", "ci_high", "n_draws_valid")},
+        })
+    return points.join(pd.DataFrame(intervals, index=points.index))
 
 
 def _view_confusion_rows(
@@ -983,10 +1019,9 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
             interval_tables.append(intervals)
 
         for view_name, view_models in benchmark_model_views().items():
-            view_order = _call_view_models(view_name, view_models, model_preds)
             _run_roc_gene_calling(
                 truth_wide, model_preds, settings, ensure_dir(os.path.join(out_dir, view_name + suffix)),
-                view_order, cohort,
+                view_models, cohort,
             )
 
         for gs_display, gs_key in _ROC_GENE_SETS.items():
@@ -1141,23 +1176,21 @@ def _run_patient_benchmark(args: argparse.Namespace, *, with_cup: bool = False) 
         conf_df = pd.DataFrame(rows)
         if conf_df.empty:
             continue
-        if with_cup:
-            conf_df = _pooled_confusion(conf_df)
-        else:
-            conf_df = conf_df.drop(columns=["tp", "fp", "tn", "fn"])
-        comparison = " + ".join(cohorts) if with_cup else "by cohort"
-        stem = f"OnOffConfusion_AORAbs{aor_bound():g}_{gs_display}_by_cohort"
-        conf_df.to_csv(os.path.join(view_out, f"{stem}.tsv"), sep="\t", index=False)
         present_models = set(conf_df["model"].astype(str))
-        maybe(
-            benchmark_patient_onoff_confusion_plot,
-            True,
-            conf_df,
-            os.path.join(view_out, stem),
-            title=f"On/Off Confusion - {gs_display} (withheld where |AOR| \u2264 {aor_bound():g}), {comparison}",
-            model_order=[model for model in ("Proteus (uncertainty-informed)", *benchmark_model_views()[view_name]) if model in present_models],
-            cohort_order=[comparison] if with_cup else list(cohorts),
-        )
+        for pooled in ([True, False] if with_cup else [False]):
+            output = _confusion_intervals(conf_df, settings, pooled=pooled)
+            if not with_cup:
+                output = output.drop(columns=["tp", "fp", "tn", "fn"])
+            comparison = " + ".join(cohorts) if pooled else "by cohort"
+            ending = "separate_cohorts" if with_cup and not pooled else "by_cohort"
+            stem = f"OnOffConfusion_AORAbs{aor_bound():g}_{gs_display}_{ending}"
+            output.to_csv(os.path.join(view_out, f"{stem}.tsv"), sep="\t", index=False)
+            benchmark_patient_onoff_confusion_plot(
+                output, os.path.join(view_out, stem),
+                title=f"On/Off Confusion - {gs_display} (withheld where |AOR| \u2264 {aor_bound():g}), {comparison}",
+                model_order=[model for model in ("Proteus (uncertainty-informed)", *benchmark_model_views()[view_name]) if model in present_models],
+                cohort_order=[comparison] if pooled else list(cohorts),
+            )
 
     if not with_cup:
         metrics_table.to_csv(

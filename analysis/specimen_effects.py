@@ -11,8 +11,8 @@ from scipy import stats
 
 from analysis import estimands as est
 from analysis import plot_utils as plots
-from analysis.analysis_utils import _mdn_activity_odds_ratio, load_truth
-from analysis.cohorts import PROJECT_ROOT, TDS_FOLDS, TDS_SPLIT_PATH, load_tds_split, reserved_crpc_ra_patients
+from analysis.analysis_utils import _mdn_activity_odds_ratio, benjamini_hochberg, load_truth
+from analysis.cohorts import PROJECT_ROOT, TDS_FOLDS, TDS_SPLIT_PATH, WGS_DEPTH_PATH, load_tds_split, reserved_crpc_ra_patients
 from analysis.common import RunSettings, write_table
 from analysis.comparators import HOLDOUT_ROOT, load_benchmark, load_oof_fields, load_proteus_fields, method_path, tds_fold_prediction_path
 
@@ -34,12 +34,13 @@ METRICS: Dict[str, str] = {
 }
 # The smallest group a rank test is run on; smaller groups are listed without a test.
 _MIN_GROUP = 3
+_COMPONENT_METRICS = {**METRICS, "tfx": "Tumor fraction", "depth_wgs": "WGS depth (x)"}
 
 
 def specimen_effects_inputs() -> List[Path]:
     """Files the specimen analysis reads, present or pending."""
     return [
-        SPECIMEN_METADATA_PATH, TDS_SPLIT_PATH, _CRPC_RA_PREDICTIONS, method_path("Proteus", "BLCA-RA"),
+        SPECIMEN_METADATA_PATH, WGS_DEPTH_PATH, TDS_SPLIT_PATH, _CRPC_RA_PREDICTIONS, method_path("Proteus", "BLCA-RA"),
         *[tds_fold_prediction_path(fold) for fold in TDS_FOLDS],
     ]
 
@@ -59,7 +60,7 @@ def load_specimen_metadata(path: Path = SPECIMEN_METADATA_PATH) -> pd.DataFrame:
     table["patient"] = [f"BLCA-RA_{sample[len('BC-TAN_'):]}" if sample.startswith("BC-TAN_") else sample for sample in table["sample"]]
     if table["patient"].duplicated().any():
         raise ValueError(f"{path} lists a patient more than once.")
-    return table.set_index("patient")[["cohort", "component", "death_to_tan_hours"]]
+    return table.set_index("patient")[["cohort", "sample", "component", "death_to_tan_hours"]]
 
 
 def sample_metrics(truth: np.ndarray, fields: Mapping[str, np.ndarray]) -> pd.DataFrame:
@@ -67,7 +68,7 @@ def sample_metrics(truth: np.ndarray, fields: Mapping[str, np.ndarray]) -> pd.Da
     coverage = est.interval_coverage(truth, fields["ci_q5"], fields["ci_q95"])
     aor = _mdn_activity_odds_ratio(None, None, fields["pi_normal"])
     active, inactive = est.aor_calls(aor)
-    scored = np.isfinite(aor)
+    scored = np.isfinite(aor) & np.isfinite(fields["prediction_mean"])
     with np.errstate(invalid="ignore", divide="ignore"):
         abstention = (scored & ~active & ~inactive).sum(axis=0) / scored.sum(axis=0)
     return pd.DataFrame({
@@ -124,6 +125,31 @@ def _component_gvw(truth: pd.DataFrame, prediction: pd.DataFrame, component: pd.
     return summary
 
 
+def _adjusted_component(table: pd.DataFrame) -> pd.DataFrame:
+    """Plasma minus serum with HC3 standard errors for the small, unbalanced component groups."""
+    rows = []
+    for metric in METRICS:
+        data = table.loc[table["cohort"].eq("CRPC-RA"), ["component", "tfx", "depth_wgs", metric]].dropna()
+        x = np.column_stack([np.ones(len(data)), data.component.eq("plasma"), data.tfx, data.depth_wgs])
+        y = data[metric].to_numpy(float)
+        df = len(y) - x.shape[1]
+        if df <= 0 or np.linalg.matrix_rank(x) != x.shape[1]:
+            raise ValueError(f"CRPC-RA {metric}: insufficient independent observations for adjusted component model")
+        inverse = np.linalg.pinv(x)
+        beta = inverse @ y
+        leverage = (x * inverse.T).sum(axis=1)
+        if np.any(np.isclose(leverage, 1)):
+            raise ValueError(f"CRPC-RA {metric}: unit leverage makes HC3 undefined")
+        se = np.linalg.norm(inverse[1] * (y - x @ beta) / (1 - leverage))
+        margin = stats.t.ppf(0.975, df) * se
+        rows.append({"metric": metric, "n_patients": len(data), "residual_df": df, "plasma_minus_serum": beta[1],
+                     "hc3_se": se, "ci_low": beta[1] - margin, "ci_high": beta[1] + margin,
+                     "p": 2 * stats.t.sf(abs(beta[1]) / se, df) if se > 0 else np.nan})
+    result = pd.DataFrame(rows)
+    result["p_bh"] = benjamini_hochberg(result["p"])
+    return result
+
+
 def run_specimen_effects(settings: RunSettings) -> List[str]:
     """Held-out accuracy of the rapid-autopsy cohorts by blood component, and against the interval from death to tissue acquisition.
 
@@ -135,6 +161,8 @@ def run_specimen_effects(settings: RunSettings) -> List[str]:
     """
     out_dir = settings.section_dir("Validation_Patient/SpecimenEffects")
     metadata = load_specimen_metadata()
+    libraries = pd.read_csv(WGS_DEPTH_PATH, sep="\t").set_index(["cohort", "sample"], verify_integrity=True)
+    metadata = metadata.join(libraries[["tfx", "depth_wgs"]], on=["cohort", "sample"], validate="one_to_one")
     notes: List[str] = []
     rows, tests = [], []
     populations = {"CRPC-RA": _crpc_ra(settings.cache_dir), "BLCA-RA": _blca_ra(settings.cache_dir)}
@@ -147,13 +175,18 @@ def run_specimen_effects(settings: RunSettings) -> List[str]:
         fields = {field: matrix[described] for field, matrix in fields.items()}
         populations[cohort] = (truth, fields, route[described])
         metrics = sample_metrics(truth.to_numpy(dtype=np.float64), {field: matrix.to_numpy(dtype=np.float64) for field, matrix in fields.items()})
+        covariates = metadata.loc[described, ["sample", "tfx", "depth_wgs"]]
+        if not (np.isfinite(covariates[["tfx", "depth_wgs"]]).all().all()
+                and covariates.tfx.between(0, 1).all() and covariates.depth_wgs.gt(0).all()):
+            raise ValueError(f"{cohort}: check exact specimen library IDs, TFx and depth in {WGS_DEPTH_PATH}")
+        metrics = metrics.join(covariates.reset_index(drop=True))
         metrics.insert(0, "predictions", route[described].to_numpy())
         metrics.insert(0, "death_to_tan_hours", metadata.loc[described, "death_to_tan_hours"].to_numpy())
         metrics.insert(0, "component", metadata.loc[described, "component"].to_numpy())
         metrics.insert(0, "patient", described)
         metrics.insert(0, "cohort", cohort)
         rows.append(metrics)
-        for metric in METRICS:
+        for metric in _COMPONENT_METRICS:
             groups = [metrics.loc[metrics["component"] == name, metric].dropna() for name in COMPONENTS]
             testable = all(len(group) >= _MIN_GROUP for group in groups)
             tests.append({
@@ -162,10 +195,12 @@ def run_specimen_effects(settings: RunSettings) -> List[str]:
                 "mannwhitney_p": float(stats.mannwhitneyu(groups[0], groups[1], alternative="two-sided").pvalue) if testable else np.nan,
             })
     table = pd.concat(rows, ignore_index=True)
+    write_table(table, out_dir / "specimen_sample_metrics.tsv")
+    write_table(_adjusted_component(table), out_dir / "CRPC-RA_adjusted_component.tsv")
     test_table = pd.DataFrame(tests)
     write_table(test_table, out_dir / "blood_component_tests.tsv")
     plots.grouped_metric_boxes(
-        table, str(out_dir / "sample_metrics_by_blood_component"), metrics=METRICS, group="cohort", group_order=list(COHORTS),
+        table, str(out_dir / "sample_metrics_by_blood_component"), metrics=_COMPONENT_METRICS, group="cohort", group_order=list(COHORTS),
         status="component", status_order=list(COMPONENTS),
         pvalues={(row.metric, row.cohort): row.mannwhitney_p for row in test_table.itertuples()},
     )

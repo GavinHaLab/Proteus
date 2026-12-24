@@ -291,12 +291,12 @@ def _nepc_cohort_predictions(cohort: str, minimum_tfx: float) -> pd.DataFrame:
 
 
 def _ne_ar_scores(pred_wide: pd.DataFrame) -> pd.DataFrame:
-    """NE.10 and AR.10 ssGSEA enrichment scores of one cohort's predictions, ranked over every gene predicted for all of its samples."""
+    """NE.10 and ARG.10 ssGSEA enrichment scores of one cohort's predictions, ranked over every gene predicted for all of its samples."""
     shortlist_sets = load_shortlist_sets()
     missing = [name for name in ("NE.10", "ARG.10") if name not in shortlist_sets]
     if missing:
         raise ValueError(f"Shortlist GMT is missing the required gene sets {missing}")
-    gene_sets = {"NE.10": shortlist_sets["NE.10"], "AR.10": shortlist_sets["ARG.10"]}
+    gene_sets = {key: shortlist_sets[key] for key in ("NE.10", "ARG.10")}
     return score_expression(pred_wide, gene_sets, ranking_universe(pred_wide), SHORTLIST_MIN_SIZE)
 
 
@@ -421,7 +421,7 @@ def _plot_crpc_uw_phenotype_panel(
     name: str,
     title: str,
 ) -> None:
-    """Three-row CRPC-UW panel: TFx, AR.10/NE.10 dual bars, phenotype.
+    """Three-row CRPC-UW panel: TFx, ARG.10/NE.10 dual bars, phenotype.
 
     Samples are split into ARPC / NEPC / MIXED groups (left→right) and ordered
     high→low TFx within each group. The scores are ssGSEA z-scores against the
@@ -489,9 +489,8 @@ def _plot_crpc_uw_phenotype_panel(
     ax_tfx.spines["top"].set_visible(False)
     ax_tfx.spines["right"].set_visible(False)
 
-    # Row 2 — AR.10 / NE.10 dual bars.
     bar_half = 0.2
-    ax_score.bar(x - bar_half, ar_vals, width=2 * bar_half, color=arpc_color, label="AR.10", edgecolor="black", linewidth=0.3)
+    ax_score.bar(x - bar_half, ar_vals, width=2 * bar_half, color=arpc_color, label="ARG.10", edgecolor="black", linewidth=0.3)
     ax_score.bar(x + bar_half, ne_vals, width=2 * bar_half, color=nepc_color, label="NE.10", edgecolor="black", linewidth=0.3)
     ax_score.axhline(0.0, color="#444444", linewidth=0.6)
     ax_score.set_ylabel("ssGSEA z-score")
@@ -529,13 +528,13 @@ def _plot_crpc_uw_phenotype_panel(
 
 
 def _run_crpc_uw_phenotype_panel(out_dir: str, args: argparse.Namespace) -> None:
-    """CRPC-UW TFx / AR.10 / NE.10 / phenotype panel."""
+    """CRPC-UW TFx / ARG.10 / NE.10 / phenotype panel."""
     roc_dir = ensure_dir(os.path.join(out_dir, "NEPC_Detection_ROC"))
     pdf_path = os.path.join(roc_dir, "crpc_uw_phenotype_panel")
     if not args.overwrite and os.path.exists(f"{pdf_path}.pdf"):
         return
 
-    print("\n  ── CRPC-UW phenotype panel (TFx / AR.10 / NE.10) ──")
+    print("\n  ── CRPC-UW phenotype panel (TFx / ARG.10 / NE.10) ──")
     records = _crpc_uw_phenotype_records()
     records = records[records["group"].isin(_CRPC_UW_PANEL_GROUP_ORDER)].reset_index(drop=True)
     if records.empty:
@@ -557,13 +556,13 @@ def _run_crpc_uw_phenotype_panel(out_dir: str, args: argparse.Namespace) -> None
     # The bars are z-scores against the panel's samples, one reference shared by the three phenotype groups.
     zscores = zscore_rows(scores)
     _plot_crpc_uw_phenotype_panel(
-        records, zscores.loc["AR.10"], zscores.loc["NE.10"], pdf_path, "CRPC-UW Phenotype Panel \u2014 AR.10 / NE.10",
+        records, zscores.loc["ARG.10"], zscores.loc["NE.10"], pdf_path, "CRPC-UW Phenotype Panel \u2014 ARG.10 / NE.10",
     )
     pd.DataFrame({
         "sample": samples, "group": records["group"].to_numpy(), "subtypes": [",".join(subtypes) for subtypes in records["subtypes"]],
         "tfx": records["tfx"].to_numpy(dtype=float),
-        "ar10_ssgsea_ES": scores.loc["AR.10"].to_numpy(), "ne10_ssgsea_ES": scores.loc["NE.10"].to_numpy(),
-        "ar10_ssgsea_zscore": zscores.loc["AR.10"].to_numpy(), "ne10_ssgsea_zscore": zscores.loc["NE.10"].to_numpy(),
+        "ar10_ssgsea_ES": scores.loc["ARG.10"].to_numpy(), "ne10_ssgsea_ES": scores.loc["NE.10"].to_numpy(),
+        "ar10_ssgsea_zscore": zscores.loc["ARG.10"].to_numpy(), "ne10_ssgsea_zscore": zscores.loc["NE.10"].to_numpy(),
     }).to_csv(os.path.join(roc_dir, "crpc_uw_phenotype_panel_inputs.tsv"), sep="\t", index=False)
     print("    CRPC-UW phenotype panel plots saved")
 

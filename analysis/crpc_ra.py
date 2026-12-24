@@ -99,7 +99,7 @@ CRPC_RA_COMPOSITION_ORDER: Tuple[str, ...] = (
     "Other",
 )
 CRPC_RA_SHORTLIST_DISPLAY: Dict[str, str] = {
-    "ARG.10": "AR.10",
+    "ARG.10": "ARG.10",
     "NE.10": "NE.10",
     "CCP.31": "CCP.31",
 }

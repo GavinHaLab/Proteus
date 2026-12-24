@@ -244,8 +244,8 @@ def run_pam50_analysis(
     emit_truth_vs_pred_confusion: bool = True,
     roc_settings: Optional[RunSettings] = None,
     sample_meta: Optional[pd.DataFrame] = None,
-) -> None:
-    """Run PAM50 classification and score comparisons for a cohort."""
+) -> Optional[Tuple[pd.DataFrame, pd.DataFrame]]:
+    """Run PAM50 comparisons, returning matched centroid scores for the pooled score-only analysis."""
     pred_for_scores = _prepare_expression_matrix_for_scores(
         pred_wide,
         context=f"PAM50 predicted {cohort_label}",
@@ -426,7 +426,7 @@ def run_pam50_analysis(
 
         if not emit_truth_vs_pred_confusion:
             print(f"    PAM50 {cohort_label}: saved pooled truth-vs-predicted subtype score comparisons")
-            return
+            return (truth_scores, pred_scores) if shared_score_columns else None
 
         comparison_df = pd.DataFrame({
             "sample": matched_samples,

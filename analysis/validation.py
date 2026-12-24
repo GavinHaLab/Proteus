@@ -11,7 +11,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from analysis.estimands import RocCurve, bootstrap_roc
+from analysis.cohorts import HELD_OUT_PATIENT_COHORTS
+from analysis.estimands import MIN_CORRELATION_N, RocCurve, aor_bound, bootstrap_roc, interval_coverage
 from analysis.analysis_utils import (
     cohort_summary_table,
     compute_gene_variance,
@@ -98,13 +99,13 @@ from analysis.crpc_ra import (
     run_crpc_ra_shortlist_score_scatters,
 )
 from analysis.differential_expression import load_shortlist_sets
-from analysis.gene_architecture import gene_architecture_inputs, run_gene_architecture
+from analysis.gene_architecture import MANE_PATH, gene_architecture_inputs, run_gene_architecture
 from analysis.leave_cohort_out import leave_cohort_out_inputs, run_leave_cohort_out
 from analysis.specimen_effects import run_specimen_effects, specimen_effects_inputs
 from analysis.ihc import IHC_FILES, run_ihc_analysis
 from analysis.interval_coverage import interval_coverage_inputs, run_interval_coverage
 from analysis.metastasis_composition import run_crpc_ra_metastasis_composition_analysis
-from analysis.oof_diagnostics import write_oof_validation_diagnostics
+from analysis.oof_diagnostics import truth_pred_correlation_values, write_oof_validation_diagnostics
 from analysis.pam50 import run_pam50_analysis
 
 __all__ = ['run_uncertainty', 'run_examples', 'run_validation_patient', 'run_validation_pdx']
@@ -991,6 +992,62 @@ def _is_ne_like_subtype(cohort: str, subtype: Any) -> bool:
     return False
 
 
+def _heldout_gene_metrics(cohort_data: Sequence[Dict[str, Any]]) -> pd.DataFrame:
+    """Keep the union of genes and use only the frozen, independent RNA-matched cohorts."""
+    fields = ("truth_wide", "pred_wide", "ci_lo", "ci_hi", "activity_odds_ratio_wide")
+    groups = {}
+    for cd in cohort_data:
+        if cd["cohort"] not in HELD_OUT_PATIENT_COHORTS or cd["status"] != "holdout":
+            continue
+        samples = cd["truth_wide"].columns.intersection(cd["pred_wide"].columns)
+        genes = cd["truth_wide"].index.union(cd["pred_wide"].index)
+        groups[cd["cohort"]] = {key: cd[key].reindex(index=genes, columns=samples).astype(float) for key in fields}
+    if not groups:
+        return pd.DataFrame()
+    pooled = {key: pd.concat([group[key] for group in groups.values()], axis=1, verify_integrity=True) for key in fields}
+    blocks = []
+    for label, group in {"pooled": pooled, **groups}.items():
+        truth, prediction = group["truth_wide"], group["pred_wide"]
+        finite = np.isfinite(truth) & np.isfinite(prediction)
+        observed, predicted = truth.where(finite), prediction.where(finite)
+        metrics = gene_level_metrics(observed, predicted).drop(columns="truth_var")
+        metrics["n"] = finite.sum(axis=1)
+        if observed.shape[1] < MIN_CORRELATION_N:
+            # gene_level_metrics returns early for small cohorts; only correlations require five pairs.
+            error = predicted - observed
+            metrics["mae"] = error.abs().mean(axis=1)
+            metrics["rmse"] = np.sqrt(error.pow(2).mean(axis=1))
+        metrics["constant_prediction"] = predicted.max(axis=1).eq(predicted.min(axis=1)).astype("boolean").where(metrics.n >= 2)
+        metrics["rna_mean"] = observed.mean(axis=1)
+        metrics["rna_sd"] = observed.std(axis=1)
+        lower, upper = group["ci_lo"], group["ci_hi"]
+        pi = interval_coverage(truth.to_numpy().T, lower.to_numpy().T, upper.to_numpy().T)
+        metrics["n_pi90"] = pi["n_pairs"]
+        metrics["pi90_coverage"] = pi["coverage"]
+        valid_width = np.isfinite(lower) & np.isfinite(upper)
+        metrics["n_width"] = valid_width.sum(axis=1)
+        metrics["median_pi90_width"] = (upper - lower).where(valid_width).median(axis=1)
+        aor = group["activity_odds_ratio_wide"]
+        scored = np.isfinite(aor) & np.isfinite(prediction)
+        metrics["n_aor"] = scored.sum(axis=1)
+        metrics["abstention_rate"] = (scored & aor.abs().le(aor_bound())).sum(axis=1) / metrics.n_aor.replace(0, np.nan)
+        blocks.append(metrics.add_prefix(f"{label}_"))
+    result = pd.concat(blocks, axis=1).rename_axis("gene")
+    ids = pd.read_csv(MANE_PATH, sep="\t", usecols=["symbol", "Ensembl_Gene"]).set_index("symbol", verify_integrity=True)
+    result.insert(0, "ensembl_gene_id", ids.Ensembl_Gene.str.split(".", regex=False).str[0])
+    return result
+
+
+def _signature_correlations(truth: pd.DataFrame, predicted: pd.DataFrame, cohorts: pd.Series) -> pd.DataFrame:
+    rows = []
+    for cohort, labels in cohorts.groupby(cohorts):
+        samples = labels.index.intersection(truth.index).intersection(predicted.index)
+        for signature in truth.columns.intersection(predicted.columns):
+            n, r, _, rho, _ = truth_pred_correlation_values(truth.loc[samples, signature], predicted.loc[samples, signature])
+            rows.append({"cohort": cohort, "signature": signature, "n": n, "pearson_r": r, "spearman_rho": rho})
+    return pd.DataFrame(rows)
+
+
 def _run_collected_validation(
     cohort_data: List[Dict[str, Any]],
     out_dir: str,
@@ -1340,7 +1397,7 @@ def _run_collected_validation(
                 )
 
     if run_pam50_crosscohort:
-        run_pam50_analysis(
+        centroids = run_pam50_analysis(
             combined_pred,
             collected_out,
             args.overwrite,
@@ -1350,6 +1407,17 @@ def _run_collected_validation(
             roc_settings=run_settings(args),
             sample_meta=collected_subtypes,
         )
+        correlations = []
+        if predicted_scores is not None:
+            correlations.append(_signature_correlations(truth_scores.T, predicted_scores.T, collected_subtypes["cohort"]))
+        if centroids is not None:
+            correlations.append(_signature_correlations(
+                centroids[0].add_prefix("PAM50_"), centroids[1].add_prefix("PAM50_"), collected_subtypes["cohort"],
+            ))
+        if correlations:
+            pd.concat(correlations, ignore_index=True).to_csv(
+                Path(collected_out) / "signature_correlations_by_cohort.tsv", sep="\t", index=False,
+            )
 
     # Save summary
     print_summary_table([summary])
@@ -1825,6 +1893,14 @@ def _run_patient_validation(args: argparse.Namespace) -> None:
     cup = _load_cup_cohort()
     if cup is not None:
         cohort_data.append(cup)
+
+    if MANE_PATH.is_file():
+        heldout = _heldout_gene_metrics(cohort_data)
+        if not heldout.empty:
+            cross = ensure_dir(os.path.join(out_dir, "CrossCohort"))
+            heldout.to_csv(Path(cross) / "gene_metrics_heldout.tsv", sep="\t", na_rep="NA")
+    else:
+        warn_missing_input("Held-out gene identifiers", MANE_PATH)
 
     if len(cohort_data) >= 2:
         _run_collected_validation(

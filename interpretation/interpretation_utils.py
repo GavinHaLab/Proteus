@@ -136,7 +136,7 @@ NUCLEOTIDE_NAMES: List[str] = ['A', 'C', 'G', 'T']
 SIGNAL_AND_SEQ_DISPLAY_NAMES: List[str] = BIOLOGICAL_SIGNAL_NAMES + ['Reference Sequence']
 
 # Scalar names follow the store's feature order, which is part of the model contract.
-TSS_FEATURE_NAMES: List[str] = list(SCALAR_FEATURES)
+TSS_FEATURE_NAMES: List[str] = ["PN periodicity ratio" if name == "pn-compaction-score" else name for name in SCALAR_FEATURES]
 
 GB_FEATURE_NAMES: List[str] = TSS_FEATURE_NAMES  # identical feature set
 
@@ -1498,7 +1498,7 @@ def plot_scalar_summary(
     gb_mean_abs = np.abs(attributions[3]).mean(axis=0)
 
     def _group_sorted(selects: Callable[[str], bool]) -> List[int]:
-        indices = [i for i, name in enumerate(TSS_FEATURE_NAMES) if selects(name)]
+        indices = [i for i, name in enumerate(SCALAR_FEATURES) if selects(name)]
         return sorted(indices, key=lambda i: gb_mean_abs[i])
 
     # Bottom-to-top: pn (least→most), fl (least→most), depth

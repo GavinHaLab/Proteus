@@ -375,6 +375,14 @@ def _primary_analysis_fingerprint(section: str, args: argparse.Namespace) -> str
         ))
         root = _section_output_path(section) / cohorts[1]
         if not discovery:
+            paths.extend(PROJECT_ROOT / path for path in (
+                "reference/MANE.GRCh38.v1.3.UniversalReference.tsv", "analysis/pam50.py",
+            ))
+            from analysis.cohorts import HELD_OUT_PATIENT_COHORTS
+
+            for cohort in HELD_OUT_PATIENT_COHORTS:
+                paths.append(PROJECT_ROOT / "results_holdout/BioDVN" / cohort / "predictions_tumor.tsv")
+                paths.extend(PROJECT_ROOT / "labels" / f"{cohort}_{suffix}.tsv" for suffix in ("Log2CPMplus1", "TFX_Subtype"))
             root = root / "CRPC-RA_Pluvicto-vs-Untreated" / "Pluvicto_pharmacodynamics" / "paired_variants"
         paths.extend(root.glob("limma_DE_*_adjusted_tfx_depth.tsv"))
         paths.extend(root.glob("volcano_*_adjusted_tfx_depth.pdf"))

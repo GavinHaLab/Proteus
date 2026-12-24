@@ -165,6 +165,29 @@ def test_ci_driver_distinguishes_three_native_cohorts():
     assert design[0, biological[0]] < design[-1, biological[0]]
 
 
+def test_confusion_intervals_resample_whole_patients_within_cohort(tmp_path):
+    from analysis.benchmarking import _confusion_intervals, _confusion_rows
+
+    rows = []
+    for i, cohort in enumerate(cohorts.HELD_OUT_PATIENT_COHORTS):
+        truth = pd.DataFrame({"a": [3., 3., 0.], "b": [0., 0., 3.]}, index=list("ABC"))
+        scores = truth.copy()
+        scores["b"] = 3. if i == 0 else 0.
+        rows.extend(_confusion_rows(truth, {"Proteus": scores}, {}, ["Proteus"], list("ABC"), cohort, "set"))
+    settings = _settings(tmp_path, 1000)
+    separate = _confusion_intervals(pd.DataFrame(rows), settings, pooled=False)
+    pooled = _confusion_intervals(pd.DataFrame(rows), settings, pooled=True).iloc[0]
+    assert separate.n_units.tolist() == [2, 2, 2] and pooled.n_units == 6
+    assert 0 < separate.iloc[0].npv_n_draws_valid < 1000
+    assert separate.iloc[0].npv_ci_low == separate.iloc[0].npv_ci_high == 1
+    # Each stratum contributes two patients. Only the first cohort has false positives.
+    draws = est.draw_clusters(est.cluster_design(list("abcdef"), ["a", "a", "b", "b", "c", "c"]), 1000, settings.seed)
+    tp = np.array([2, 1, 2, 0, 2, 0])[draws].sum(axis=1)
+    fp = (draws == 1).sum(axis=1) * 2
+    np.testing.assert_allclose([pooled.ppv_ci_low, pooled.ppv_ci_high], np.percentile(tp / (tp + fp), [2.5, 97.5]))
+    assert "_patients" not in separate and "_patients" not in pooled
+
+
 def test_with_cup_confusion_pools_calls_after_calibration():
     from analysis.benchmarking import _pooled_confusion
 
@@ -249,11 +272,66 @@ def test_unit_with_two_samples_in_one_replicate_set_is_rejected(tmp_path):
         bench.score_cell(cell, ["Proteus"], _settings(tmp_path), {})
 
 
+def test_heldout_gene_union_and_metric_specific_pairs(tmp_path, monkeypatch):
+    from analysis import validation
+
+    mane = tmp_path / "mane.tsv"
+    mane.write_text("symbol\tEnsembl_Gene\nA\tENSG1.2\nB\tENSG2.1\n")
+    monkeypatch.setattr(validation, "MANE_PATH", mane)
+
+    def cohort(name, gene, status="holdout"):
+        truth = pd.DataFrame([np.arange(6.)], index=[gene], columns=[f"{name}_{i}" for i in range(6)])
+        return dict(cohort=name, status=status, truth_wide=truth, pred_wide=truth * 0 + 1,
+                    ci_lo=truth - 1, ci_hi=truth + 1, activity_odds_ratio_wide=truth * 0 + est.aor_bound())
+
+    held = cohort("BLCA-RA", "A")
+    held["pred_wide"].iloc[0, 0] = np.nan
+    held["truth_wide"].iloc[0, 0] = np.nan
+    held["ci_lo"].iloc[0, 1] = np.nan
+    held["activity_odds_ratio_wide"].iloc[0, 2] = np.nan
+    cup = cohort("CUP", "B")
+    cup["pred_wide"].iloc[0, :2] = np.nan
+    result = validation._heldout_gene_metrics([held, cup, cohort("CRPC-RA", "A"), cohort("SCLC", "B", "validation")])
+    assert result.index.tolist() == ["A", "B"] and result.at["A", "ensembl_gene_id"] == "ENSG1"
+    a = result.loc["A"]
+    assert a.pooled_n == 5 and a.pooled_constant_prediction and a.pooled_spearman_rho == 0
+    assert (a.pooled_n_pi90, a.pooled_n_width, a.pooled_n_aor) == (4, 5, 4)
+    assert a.pooled_abstention_rate == 1 and np.isnan(a.CUP_mae)
+    assert result.at["B", "pooled_n"] == 4 and np.isnan(result.at["B", "pooled_pearson_r"])
+
+
+def test_native_depth_pairs_reordered_patients_and_excludes_incomplete_cases(tmp_path):
+    original = _synthetic_cell(donors=("KP1",))
+    original.dataset = "CRPC-WCDT"
+    positions = np.r_[8:0:-1, 0:9, 0:9]
+    samples = original.samples.iloc[positions].copy()
+    samples["protocol"] = "native_downsampled"
+    samples["target_depth"] = np.repeat([30, 10, 5], [8, 9, 9])
+    native = comparators.Benchmark(
+        "PHA", original.genes, samples, original.truth[:, positions],
+        {"Proteus": original.scores["Proteus"][:, positions]},
+        {key: values[:, positions] for key, values in original.proteus.items()},
+    )
+    table = bench._native_depth_metrics(original, native, _settings(tmp_path, 10))
+    assert len(table) == 42 and table.n_patients.eq(8).all()
+    differences = table.loc[table.metric.str.startswith("delta_")]
+    np.testing.assert_allclose(differences[["estimate", "ci_low", "ci_high"]], 0, atol=1e-12)
+
+
 def test_target_gene_table_reports_counts(tmp_path):
     table = bench._target_gene_rows(_synthetic_cell(), _settings(tmp_path), {"cohort": "CRPC-WCDT"})
     assert table["gene"].tolist() == list(bench.TARGET_GENES)
     assert (table["n_samples"] == 18).all() and (table["n_units"] == 9).all()
     assert (table["n_called_active"] + table["n_called_inactive"] + table["n_abstained"] == table["n_samples"]).all()
+    assert table.n_patients.eq(9).all() and table.n_pi90.eq(18).all()
+    cell = _synthetic_cell()
+    cell.scores["Proteus"][0] = 1.8
+    cell.proteus["pi_normal"][0] = 0.001
+    cell.proteus["pi_normal"][0, :2] = [np.nan, 0.5]
+    cell.scores["Proteus"][0, 2] = np.nan
+    row = bench._target_gene_rows(cell, _settings(tmp_path), {"cohort": "CRPC-WCDT"}).iloc[0]
+    assert (row.n_evaluable, row.n_called_active, row.n_abstained) == (16, 15, 1)
+    assert row.abstention_rate == 1 / 16
 
 
 def test_gene_orders_are_seeded_and_panels_nested():
@@ -382,6 +460,24 @@ def test_statistic_names_expand_to_columns():
     assert expanded[["metric", "gene_set", "method", "comparator"]].values.tolist() == [
         ["gvw_rho", "all genes", "Proteus", ""], ["auroc", "SetA", "Proteus", "XGBoost"],
     ]
+
+
+def test_architecture_uses_versioned_inclusive_mane_exons_and_distinguishes_missing_mouse(tmp_path):
+    from analysis.gene_architecture import architecture_table, MOUSE_READS
+
+    mane, exons, mouse = [tmp_path / name for name in ("mane", "exons", "mouse")]
+    mane.write_text("symbol\tRefSeq_nuc\tchr_start\tchr_end\nA\tNM_A.1\t1\t10\nB\tNM_B.2\t7\t7\n")
+    mouse.write_text("GeneName\twidth\tBALB_count$records\tC57BL_count$records\tNOD_S_count$records\nA\t10\t0\t0\t0\n")
+    header = "RefSeq_nuc\tstart\tend\nNM_B.2\t7\t7\nNM_A.1\t1\t3\n"
+    exons.write_text(header + "NM_A.1\t9\t10\n")
+    table = architecture_table(mane, mouse, exons)
+    assert table.loc["A", ["exon_count", "genomic_span_bp", "exonic_bp", "mean_exon_size_bp", "exonic_fraction"]].tolist() == [2, 10, 5, 2.5, .5]
+    assert table.at["B", "exonic_fraction"] == 1
+    assert table.at["A", MOUSE_READS] == 0 and pd.isna(table.at["B", MOUSE_READS])
+    for invalid in ("NM_A.1\t3\t10\n", "NM_A.2\t9\t10\n"):
+        exons.write_text(header + invalid)
+        with pytest.raises(ValueError, match="MANE"):
+            architecture_table(mane, mouse, exons)
 
 
 def test_architecture_bins_are_equal_count_and_keep_genes_without_mouse_reads_apart():
@@ -558,6 +654,50 @@ def test_two_models_are_scored_on_their_shared_pairs_with_paired_differences(tmp
         difference = table.loc[(metric, PRODUCTION_MODEL, ""), "estimate"] - table.loc[(metric, TDS_MODEL, ""), "estimate"]
         assert table.loc[(metric, PRODUCTION_MODEL, TDS_MODEL), "estimate"] == pytest.approx(difference)
     assert table.loc[("mae", PRODUCTION_MODEL, TDS_MODEL), "ci_high"] < 0 < table.loc[("gvw_rho", PRODUCTION_MODEL, TDS_MODEL), "ci_low"]
+
+
+def test_specimen_plots_and_export_share_blca_measurements(tmp_path, monkeypatch):
+    from analysis import specimen_effects as sp
+
+    rng = np.random.default_rng(42)
+    metadata, libraries, populations = [], [], {}
+    for cohort in sp.COHORTS:
+        patients = [f"{cohort}_{i}" for i in range(8)]
+        for i, patient in enumerate(patients):
+            library = patient.replace("BLCA-RA_", "BC-TAN_")
+            metadata.append({"patient": patient, "sample": library, "cohort": cohort, "component": sp.COMPONENTS[i % 2],
+                             "death_to_tan_hours": i if cohort == "BLCA-RA" else np.nan})
+            libraries.append({"sample": library, "cohort": cohort, "depth_wgs": 10 + i, "tfx": rng.uniform(.1, .9)})
+        truth = pd.DataFrame(rng.normal(size=(12, 8)), columns=patients)
+        pred = truth + rng.normal(size=truth.shape)
+        fields = {"prediction_mean": pred, "ci_q5": pred - 1, "ci_q95": pred + 1,
+                  "pi_normal": pd.DataFrame(np.where(np.arange(12)[:, None] < np.arange(8), .5, .99), columns=patients)}
+        populations[cohort] = truth, fields, pd.Series("test", index=patients)
+    path = tmp_path / "depth.tsv"
+    pd.DataFrame(libraries[::-1]).to_csv(path, sep="\t", index=False)
+    monkeypatch.setattr(sp, "WGS_DEPTH_PATH", path)
+    monkeypatch.setattr(sp, "load_specimen_metadata", lambda: pd.DataFrame(metadata).set_index("patient"))
+    monkeypatch.setattr(sp, "_crpc_ra", lambda cache: populations["CRPC-RA"])
+    monkeypatch.setattr(sp, "_blca_ra", lambda cache: populations["BLCA-RA"])
+    captured = {}
+
+    def boxes(table, name, **kwargs):
+        captured["boxes"] = table.loc[table.cohort == "BLCA-RA"].set_index("patient").abstention_rate
+
+    def scatter(x, y, name, **kwargs):
+        if y.name == "abstention_rate":
+            captured["scatter"] = y
+
+    monkeypatch.setattr(sp.plots, "grouped_metric_boxes", boxes)
+    monkeypatch.setattr(sp.plots, "clinical_correlation_scatter", scatter)
+    sp.run_specimen_effects(_settings(tmp_path))
+    pd.testing.assert_series_equal(captured["boxes"], captured["scatter"], check_exact=True)
+    output = tmp_path / "Validation_Patient/SpecimenEffects"
+    exported = pd.read_csv(output / "specimen_sample_metrics.tsv", sep="\t", index_col="patient")
+    np.testing.assert_allclose(exported.loc[captured["boxes"].index, "abstention_rate"], np.arange(8) / 12)
+    assert exported.at["BLCA-RA_2", "depth_wgs"] == 12
+    adjusted = pd.read_csv(output / "CRPC-RA_adjusted_component.tsv", sep="\t")
+    assert len(adjusted) == 5 and adjusted.residual_df.eq(4).all() and adjusted.p_bh.notna().all()
 
 
 def test_specimen_metrics_count_abstention_over_scored_genes_and_metadata_follows_the_label_names(tmp_path):
